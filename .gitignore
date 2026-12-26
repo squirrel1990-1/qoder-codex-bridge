@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
+node_modules/
+.venv/
+.env
+*.log
+*.zip
+dist/
+.harness-hub/
+.qoder-codex-bridge/
+harness-hub-runtime/
+listener.json
+*.db
+*.db-wal
+*.db-shm

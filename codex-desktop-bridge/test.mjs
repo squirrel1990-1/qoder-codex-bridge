@@ -1,0 +1,181 @@
+import assert from "node:assert/strict"
+import { spawn, spawnSync } from "node:child_process"
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
+
+const root = await mkdtemp(path.join(os.tmpdir(), "codex-desktop-bridge-test-"))
+const workspace = path.join(root, "workspace")
+const bridgeHome = path.join(root, "bridge-home")
+await mkdir(workspace)
+const child = spawn(process.execPath, [fileURLToPath(new URL("./server.mjs", import.meta.url))], {
+  env: { ...process.env, QODER_CODEX_BRIDGE_HOME: bridgeHome },
+  stdio: ["pipe", "pipe", "pipe"],
+})
+const exited = new Promise(resolve => child.once("exit", resolve))
+const pending = new Map()
+const errors = []
+let sequence = 0
+let stdout = ""
+
+child.stderr.on("data", chunk => errors.push(chunk.toString("utf8")))
+child.stdout.on("data", chunk => {
+  stdout += chunk.toString("utf8")
+  while (stdout.includes("\n")) {
+    const end = stdout.indexOf("\n")
+    const line = stdout.slice(0, end)
+    stdout = stdout.slice(end + 1)
+    if (!line.trim()) continue
+    const message = JSON.parse(line)
+    const request = pending.get(message.id)
+    if (!request) continue
+    pending.delete(message.id)
+    clearTimeout(request.clock)
+    if (message.error) request.reject(new Error(message.error.message))
+    else request.resolve(message.result)
+  }
+})
+
+function rpc(method, params) {
+  const id = ++sequence
+  return new Promise((resolve, reject) => {
+    const clock = setTimeout(() => {
+      pending.delete(id)
+      reject(new Error(`RPC timeout: ${method}`))
+    }, 5000)
+    pending.set(id, { resolve, reject, clock })
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`)
+  })
+}
+
+async function waitFor(check, description) {
+  const deadline = Date.now() + 8000
+  while (Date.now() < deadline) {
+    try {
+      const value = await check()
+      if (value) return value
+    } catch {}
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  throw new Error(`Timed out: ${description}`)
+}
+
+async function http(connection, method, route, body, authorized = true) {
+  const headers = {}
+  if (authorized) headers.Authorization = `Bearer ${connection.token}`
+  if (body !== undefined) headers["Content-Type"] = "application/json"
+  const response = await fetch(`http://127.0.0.1:${connection.port}${route}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  return { status: response.status, body: await response.json() }
+}
+
+const watchdog = setTimeout(() => {
+  console.error("Test watchdog expired")
+  child.kill()
+  process.exit(1)
+}, 20000)
+
+try {
+  const connection = await waitFor(async () => JSON.parse(await readFile(path.join(bridgeHome, "listener.json"), "utf8")), "listener discovery")
+  assert.equal(connection.protocol, 1)
+  assert.equal((await http(connection, "GET", "/health", undefined, false)).status, 401)
+  await rpc("initialize", {
+    protocolVersion: "2025-11-25",
+    capabilities: { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } } },
+  })
+  const listed = await rpc("tools/list", {})
+  const entrypoint = listed.tools.find(tool => tool.name === "open_bridge_thread")
+  assert.equal(entrypoint?._meta?.["qoder/ui"]?.entrypoints?.[0]?.type, "thread")
+  assert.ok(listed.tools.some(tool => tool.name === "open_bridge" && !tool._meta.ui.visibility))
+  const globalEntrypoint = listed.tools.find(tool => tool.name === "open_bridge_global")
+  assert.equal(globalEntrypoint?._meta?.["qoder/ui"]?.entrypoints?.[0]?.type, "global")
+  const resource = await rpc("resources/read", { uri: "ui://codex-desktop-bridge/main.html" })
+  assert.match(resource.contents[0].text, /Codex 后台桥接/)
+  const appSource = await readFile(new URL("./app.js", import.meta.url), "utf8")
+  assert.match(appSource, /target: "active"/)
+  assert.match(appSource, /job\.sessionMode === "new"/)
+  const submission = {
+    requestId: "test-request-0001",
+    workspace,
+    prompt: "Execute the integration fixture.",
+    acceptance: "Return a structured result.",
+  }
+  let created
+  if (process.env.QODER_DELEGATE_CLIENT) {
+    const client = spawnSync("python", [
+      "-I",
+      process.env.QODER_DELEGATE_CLIENT,
+      "--connection",
+      path.join(bridgeHome, "listener.json"),
+      "submit",
+      "--workspace",
+      workspace,
+      "--prompt",
+      submission.prompt,
+      "--acceptance",
+      submission.acceptance,
+      "--request-id",
+      submission.requestId,
+      "--no-wait",
+    ], { encoding: "utf8" })
+    assert.equal(client.status, 0, client.stderr)
+    created = { status: 202, body: JSON.parse(client.stdout) }
+  } else {
+    created = await http(connection, "POST", "/jobs", submission)
+  }
+  assert.equal(created.status, 202)
+  assert.equal(created.body.status, "queued")
+  assert.equal(created.body.sessionMode, "active")
+  const duplicate = await http(connection, "POST", "/jobs", submission)
+  assert.equal(duplicate.body.id, created.body.id)
+  const explicitNew = await http(connection, "POST", "/jobs", { ...submission, requestId: "test-request-new1", sessionMode: "new" })
+  assert.equal(explicitNew.body.sessionMode, "new")
+  const invalidMode = await http(connection, "POST", "/jobs", { ...submission, requestId: "test-request-bad1", sessionMode: "invalid" })
+  assert.equal(invalidMode.status, 400)
+  const picked = await rpc("tools/call", { name: "bridge_poll", arguments: {} })
+  const job = picked.structuredContent.job
+  assert.equal(job.id, created.body.id)
+  assert.match(job.message, /result\.json/)
+  await rpc("tools/call", { name: "bridge_mark_submitted", arguments: { jobId: job.id, sessionId: "test-session" } })
+  await writeFile(created.body.resultPath, JSON.stringify({
+    status: "completed",
+    summary: "Fixture completed.",
+    changedFiles: ["example.txt"],
+    tests: [{ command: "fixture-test", status: "passed", summary: "ok" }],
+    remainingIssues: [],
+  }))
+  const completed = await waitFor(async () => {
+    const response = await http(connection, "GET", `/jobs/${job.id}`)
+    return response.body.status === "completed" ? response.body : null
+  }, "structured result")
+  assert.equal(completed.result.summary, "Fixture completed.")
+  assert.equal(completed.sessionId, "test-session")
+  if (process.env.QODER_DELEGATE_CLIENT) {
+    const client = spawnSync("python", [
+      "-I",
+      process.env.QODER_DELEGATE_CLIENT,
+      "--connection",
+      path.join(bridgeHome, "listener.json"),
+      "wait",
+      job.id,
+      "--timeout",
+      "1",
+    ], { encoding: "utf8" })
+    assert.equal(client.status, 0, client.stderr)
+    assert.equal(JSON.parse(client.stdout).result.summary, "Fixture completed.")
+  }
+  console.log("PASS: discovery, authentication, idempotent submission, MCP pickup, session receipt, and result collection")
+} catch (error) {
+  console.error(error.message)
+  if (errors.length) console.error(errors.join("").slice(-2000))
+  process.exitCode = 1
+} finally {
+  clearTimeout(watchdog)
+  child.kill()
+  await exited
+  await rm(root, { recursive: true, force: true })
+}

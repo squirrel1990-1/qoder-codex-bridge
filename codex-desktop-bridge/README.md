@@ -1,0 +1,87 @@
+# Codex 后台桥接
+
+这是一个面向 Qoder Desktop CN 的本地 MCP App 插件。它让 Codex 通过 `127.0.0.1` HTTP 接口提交子任务，插件页面使用 Qoder 官方的 `ui/message` 能力把任务送进当前会话（默认）或显式新建的后台会话，避免模拟前台键鼠。
+
+## 工作方式
+
+```text
+Codex / qoder_delegate.py
+        │ 回环 HTTP + 随机连接密钥
+        ▼
+插件 MCP 服务 → 会话侧边栏中的桥接页面
+                     │ ui/message: target=active（默认）
+                     │ 或 target=new, background=true（显式新建）
+                     ▼
+              Qoder Desktop CN 后台任务
+                     │ 写入 result.json
+                     ▼
+              Codex 查询并独立审查
+```
+
+插件不读取 Qoder 私有会话或登录数据，不需要 Qoder CLI 账号，也不包含任何 Qoder/OpenAI 凭据。
+
+## 使用前提
+
+1. 安装并启用插件，等待其 MCP 服务连接成功。
+2. 在 Qoder Desktop CN 中打开目标项目的本地工作区会话。
+3. 打开会话右侧边栏，从 **More tools / + → Apps** 中选择 **Codex 后台桥接**。如果希望持续使用同一个研究会话，就在该会话中打开桥接；默认 `sessionMode: "active"` 会把后续任务追加到当前会话，不再每次新建对话。只有明确提交 `sessionMode: "new"` 时才创建独立后台会话。若侧边栏没有显示插件，可从左侧 **More → Codex 桥接控制台** 打开，或直接在 Qoder 中说“打开 Codex 后台桥接”。
+4. 确认桥接显示已连接。保持标签页存活即可，Qoder 窗口可以最小化。
+5. Codex 提交任务时使用的 `workspace` 必须与该 Qoder 工作区一致；任务继承当前会话的工作区、执行目标和模型。
+
+关闭桥接标签页后，不能再领取新任务；已经被 Qoder 接受的后台任务不会因为本地等待停止而自动取消。
+
+## Codex 侧调用
+
+配套的 `delegate-to-qoder` Skill 位于同级源码目录。直接使用脚本时：
+
+```bash
+python scripts/qoder_delegate.py submit --workspace "<项目绝对路径>" --prompt-file "<UTF-8 任务文件>" --acceptance-file "<UTF-8 验收文件>"
+```
+
+并行提交时添加 `--no-wait`，保存返回的任务 ID，再执行：
+
+```bash
+python scripts/qoder_delegate.py wait "<任务 ID>" --timeout 1800
+```
+
+连接信息保存在 `~/.qoder-codex-bridge/listener.json`，其中包含每次服务启动时生成的随机密钥。不要分享该文件；它不包含 Qoder 登录令牌。
+
+## 结果契约
+
+每个任务目录为 `<工作区>/.qoder-codex-bridge/<任务 ID>/`。Qoder 被要求先写 `result.tmp`，再重命名为 `result.json`：
+
+```json
+{
+  "status": "completed",
+  "summary": "简要结果",
+  "changedFiles": ["src/example.ts"],
+  "tests": [
+    {"command": "npm test", "status": "passed", "summary": "全部通过"}
+  ],
+  "remainingIssues": []
+}
+```
+
+`status` 只能是 `completed` 或 `failed`。结果文件最大 512 KiB。该隐藏目录不会自动加入 `.gitignore`，可按项目需要自行添加。
+
+## 安全与边界
+
+- HTTP 服务只绑定 `127.0.0.1`，要求随机 Bearer 密钥，并拒绝带 `Origin` 的浏览器跨源请求。
+- 不绕过 Qoder 权限模型；任务仍可能需要人工批准。新建会话的创建授权最长等待 12 小时，页面会提示允许或信任插件，不会把短暂未操作误判为失败。
+- 提交结果未确认时不会自动重试，以免创建重复任务。重试 HTTP 提交必须复用同一个 `requestId`。
+- 最多同时提交三个后台任务。
+- 当前版本只支持一个桥接页面实例，不支持主动取消已接受的 Qoder 会话。
+- MCP 服务重启后不会恢复内存中的队列；已有结果文件仍保留，但需要重新提交未开始的任务。
+- 等待超时只停止 Codex 的本地等待，不表示 Qoder 后台任务已停止。
+- Qoder 的摘要不是正确性证明，Codex 仍须检查实际 diff 和测试证据。
+
+## 开发验证
+
+需要 Node.js 22 或更高版本，无第三方依赖：
+
+```bash
+npm run check
+npm test
+```
+
+集成测试覆盖连接发现、密钥认证、幂等提交、MCP 领取、会话回执登记和结构化结果收集。实际 Qoder 宿主中的后台创建、页面布局和权限行为仍需在安装后验证。

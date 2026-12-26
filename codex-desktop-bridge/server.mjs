@@ -1,0 +1,433 @@
+import { createServer } from "node:http"
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
+import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
+
+const version = "0.2.1"
+const resourceUri = "ui://codex-desktop-bridge/main.html"
+const bridgeHome = path.resolve(process.env.QODER_CODEX_BRIDGE_HOME || path.join(os.homedir(), ".qoder-codex-bridge"))
+const listenerPath = path.join(bridgeHome, "listener.json")
+const token = randomBytes(32).toString("base64url")
+const jobs = new Map()
+const requestIndex = new Map()
+const queue = []
+const maxConcurrent = 3
+const submissionTimeoutMs = 12 * 60 * 60 * 1000
+const maxResultBytes = 512 * 1024
+const pageScript = (await readFile(new URL("./app.js", import.meta.url), "utf8")).replaceAll("</script", "<\\/script")
+const html = (await readFile(new URL("./app.html", import.meta.url), "utf8")).replace("/* APP_SCRIPT */", () => pageScript)
+const emptySchema = { type: "object", properties: {}, additionalProperties: false }
+const tools = [
+  {
+    name: "open_bridge",
+    title: "打开 Codex 桥接",
+    description: "在当前 Qoder 会话中打开 Codex 后台桥接页面。",
+    inputSchema: emptySchema,
+    annotations: { readOnlyHint: true },
+    _meta: { ui: { resourceUri } },
+  },
+  {
+    name: "open_bridge_global",
+    title: "Codex 桥接控制台",
+    description: "从左侧 More 菜单打开 Codex 后台桥接控制台。",
+    inputSchema: emptySchema,
+    annotations: { readOnlyHint: true },
+    _meta: { ui: { resourceUri, visibility: ["app"] }, "qoder/ui": { entrypoints: [{ type: "global" }] } },
+  },
+  {
+    name: "open_bridge_thread",
+    title: "Codex 后台桥接",
+    description: "在当前工作区旁打开 Codex 后台任务桥接页面。",
+    inputSchema: emptySchema,
+    annotations: { readOnlyHint: true },
+    _meta: { ui: { resourceUri, visibility: ["app"] }, "qoder/ui": { entrypoints: [{ type: "thread" }] } },
+  },
+  {
+    name: "bridge_poll",
+    description: "读取桥接状态并领取一个待提交任务，仅供桥接页面调用。",
+    inputSchema: emptySchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  {
+    name: "bridge_mark_submitted",
+    description: "记录 Qoder 已接受的后台会话，仅供桥接页面调用。",
+    inputSchema: {
+      type: "object",
+      properties: { jobId: { type: "string" }, sessionId: { type: "string", minLength: 1, maxLength: 128 } },
+      required: ["jobId", "sessionId"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  {
+    name: "bridge_mark_unconfirmed",
+    description: "记录提交结果未确认，禁止自动重试，仅供桥接页面调用。",
+    inputSchema: {
+      type: "object",
+      properties: { jobId: { type: "string" }, message: { type: "string", maxLength: 500 } },
+      required: ["jobId", "message"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+]
+
+let offersApps = false
+
+function publicJob(job, includeMessage = false) {
+  const value = {
+    id: job.id,
+    requestId: job.requestId,
+    sessionMode: job.sessionMode,
+    status: job.status,
+    workspace: job.workspace,
+    resultPath: job.resultPath,
+    sessionId: job.sessionId,
+    error: job.error,
+    result: job.result,
+    createdAt: job.createdAt,
+    submittedAt: job.submittedAt,
+    completedAt: job.completedAt,
+  }
+  if (includeMessage) value.message = job.message
+  return value
+}
+
+function snapshot(job) {
+  return {
+    version,
+    listener: "127.0.0.1",
+    job: job ? publicJob(job, true) : null,
+    jobs: [...jobs.values()].reverse().slice(0, 30).map(item => publicJob(item)),
+  }
+}
+
+function toolResult(data, text = "桥接状态已更新。") {
+  return { content: [{ type: "text", text }], structuredContent: data }
+}
+
+function validateResult(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("结果必须是 JSON 对象")
+  if (!["completed", "failed"].includes(value.status)) throw new Error("status 必须是 completed 或 failed")
+  if (typeof value.summary !== "string" || !value.summary.trim()) throw new Error("summary 必须是非空字符串")
+  if (value.changedFiles !== undefined && (!Array.isArray(value.changedFiles) || value.changedFiles.some(item => typeof item !== "string"))) {
+    throw new Error("changedFiles 必须是字符串数组")
+  }
+  if (value.remainingIssues !== undefined && (!Array.isArray(value.remainingIssues) || value.remainingIssues.some(item => typeof item !== "string"))) {
+    throw new Error("remainingIssues 必须是字符串数组")
+  }
+  if (value.tests !== undefined && !Array.isArray(value.tests)) throw new Error("tests 必须是数组")
+  return value
+}
+
+async function refreshJob(job) {
+  if (job.status === "submitting" && Date.now() - job.pickedAt > submissionTimeoutMs) {
+    job.status = "unknown"
+    job.error = "提交状态未确认。请检查 Qoder 会话；为避免重复执行，不会自动重试。"
+  }
+  if (["queued", "submitting", "completed", "failed"].includes(job.status)) return
+  try {
+    const info = await stat(job.resultPath)
+    if (info.size > maxResultBytes) throw new Error("结果文件超过 512 KiB")
+    const result = validateResult(JSON.parse(await readFile(job.resultPath, "utf8")))
+    job.result = result
+    job.status = result.status
+    job.completedAt = new Date().toISOString()
+    job.error = undefined
+  } catch (error) {
+    if (error?.code === "ENOENT") return
+    job.status = "failed"
+    job.error = `结果文件无效：${error.message}`
+    job.completedAt = new Date().toISOString()
+  }
+}
+
+async function refreshJobs() {
+  await Promise.all([...jobs.values()].map(refreshJob))
+}
+
+function buildMessage(job) {
+  return [
+    "你是 Codex 委派给 Qoder Desktop 的后台执行端。",
+    `工作区：${job.workspace}`,
+    "只在上述工作区内完成任务。不要提交或推送 Git，不要访问或修改其他项目。",
+    "",
+    "任务：",
+    job.prompt,
+    "",
+    "验收标准：",
+    job.acceptance || "完成任务，并运行与修改相关的合理验证；无法验证时明确说明原因。",
+    "",
+    "无论成功、失败或受阻，结束时都必须写结构化结果。先写入 result.tmp，再重命名为 result.json，目标路径：",
+    job.resultPath,
+    "",
+    "JSON 格式：",
+    "{",
+    '  "status": "completed 或 failed",',
+    '  "summary": "简要结果",',
+    '  "changedFiles": ["相对工作区的文件路径"],',
+    '  "tests": [{"command": "实际命令", "status": "passed、failed 或 not_run", "summary": "结果"}],',
+    '  "remainingIssues": ["尚未解决的问题"]',
+    "}",
+    "结果文件不是任务完成的替代品；必须先完成实际修改与验证。",
+  ].join("\n")
+}
+
+async function resolveWorkspace(value) {
+  if (typeof value !== "string" || !value.trim() || value.length > 4096 || value.includes("\0")) throw httpError(400, "workspace 必须是有效的绝对目录")
+  if (!path.isAbsolute(value)) throw httpError(400, "workspace 必须是绝对路径")
+  try {
+    const resolved = await realpath(path.resolve(value))
+    if (!(await stat(resolved)).isDirectory()) throw new Error("not a directory")
+    return resolved
+  } catch {
+    throw httpError(400, "workspace 目录不存在或不可访问")
+  }
+}
+
+function validateText(value, name, maxLength, required) {
+  if (value === undefined && !required) return ""
+  if (typeof value !== "string" || value.length > maxLength || (required && !value.trim())) {
+    throw httpError(400, `${name} 长度或格式无效`)
+  }
+  return value
+}
+
+async function createJob(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw httpError(400, "请求体必须是 JSON 对象")
+  const requestId = body.requestId === undefined ? randomUUID() : validateText(body.requestId, "requestId", 128, true)
+  if (!/^[A-Za-z0-9_-]{8,128}$/.test(requestId)) throw httpError(400, "requestId 只能包含字母、数字、下划线和连字符")
+  if (requestIndex.has(requestId)) return jobs.get(requestIndex.get(requestId))
+  const prompt = validateText(body.prompt, "prompt", 60_000, true)
+  const acceptance = validateText(body.acceptance, "acceptance", 20_000, false)
+  const sessionMode = body.sessionMode === undefined ? "active" : body.sessionMode
+  if (!["active", "new"].includes(sessionMode)) throw httpError(400, "sessionMode 必须是 active 或 new")
+  const workspace = await resolveWorkspace(body.workspace)
+  const id = randomUUID()
+  const resultPath = path.join(workspace, ".qoder-codex-bridge", id, "result.json")
+  await mkdir(path.dirname(resultPath), { recursive: true })
+  const job = {
+    id,
+    requestId,
+    prompt,
+    acceptance,
+    sessionMode,
+    workspace,
+    resultPath,
+    status: "queued",
+    createdAt: new Date().toISOString(),
+  }
+  job.message = buildMessage(job)
+  jobs.set(id, job)
+  requestIndex.set(requestId, id)
+  queue.push(id)
+  return job
+}
+
+async function pickJob() {
+  await refreshJobs()
+  const active = [...jobs.values()].filter(job => ["submitting", "running"].includes(job.status)).length
+  if (active >= maxConcurrent || queue.length === 0) return null
+  const job = jobs.get(queue.shift())
+  job.status = "submitting"
+  job.pickedAt = Date.now()
+  return job
+}
+
+function httpError(status, message) {
+  return Object.assign(new Error(message), { status })
+}
+
+function sendJson(response, status, value) {
+  if (response.headersSent) return
+  const body = JSON.stringify(value)
+  response.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(body),
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  })
+  response.end(body)
+}
+
+function authorize(request) {
+  if (request.headers.origin) throw httpError(403, "不接受浏览器跨源请求")
+  const actual = request.headers.authorization || ""
+  const expected = `Bearer ${token}`
+  const left = Buffer.from(actual)
+  const right = Buffer.from(expected)
+  if (left.length !== right.length || !timingSafeEqual(left, right)) throw httpError(401, "连接密钥无效")
+}
+
+async function requestBody(request) {
+  if (!String(request.headers["content-type"] || "").toLowerCase().startsWith("application/json")) {
+    throw httpError(415, "Content-Type 必须是 application/json")
+  }
+  const chunks = []
+  let size = 0
+  for await (const chunk of request) {
+    size += chunk.length
+    if (size > 128 * 1024) throw httpError(413, "请求体超过 128 KiB")
+    chunks.push(chunk)
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"))
+  } catch {
+    throw httpError(400, "请求体不是有效 JSON")
+  }
+}
+
+async function handleHttp(request, response) {
+  try {
+    authorize(request)
+    const url = new URL(request.url, "http://127.0.0.1")
+    if (request.method === "GET" && url.pathname === "/health") {
+      await refreshJobs()
+      return sendJson(response, 200, {
+        status: "ok",
+        version,
+        queued: queue.length,
+        active: [...jobs.values()].filter(job => ["submitting", "running"].includes(job.status)).length,
+      })
+    }
+    if (request.method === "POST" && url.pathname === "/jobs") {
+      const job = await createJob(await requestBody(request))
+      return sendJson(response, 202, publicJob(job))
+    }
+    const match = url.pathname.match(/^\/jobs\/([a-f0-9-]{36})$/)
+    if (request.method === "GET" && match) {
+      const job = jobs.get(match[1])
+      if (!job) throw httpError(404, "任务不存在；桥接服务重启后不会恢复内存中的任务")
+      await refreshJob(job)
+      return sendJson(response, 200, publicJob(job))
+    }
+    throw httpError(404, "接口不存在")
+  } catch (error) {
+    sendJson(response, error.status || 500, { error: error.status ? error.message : "桥接服务内部错误" })
+  }
+}
+
+await mkdir(bridgeHome, { recursive: true })
+const httpServer = createServer((request, response) => { void handleHttp(request, response) })
+await new Promise((resolve, reject) => {
+  httpServer.once("error", reject)
+  httpServer.listen(0, "127.0.0.1", resolve)
+})
+const listener = {
+  protocol: 1,
+  version,
+  host: "127.0.0.1",
+  port: httpServer.address().port,
+  token,
+  pid: process.pid,
+  createdAt: new Date().toISOString(),
+}
+const listenerTemp = `${listenerPath}.${process.pid}.tmp`
+await writeFile(listenerTemp, `${JSON.stringify(listener, null, 2)}\n`, { mode: 0o600 })
+await rename(listenerTemp, listenerPath)
+
+const reply = message => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`)
+
+async function handleRpc(request) {
+  if (!request || request.jsonrpc !== "2.0" || typeof request.method !== "string") {
+    reply({ id: null, error: { code: -32600, message: "Invalid request" } })
+    return
+  }
+  if (request.id === undefined) return
+  if (typeof request.id !== "string" && typeof request.id !== "number") {
+    reply({ id: null, error: { code: -32600, message: "Invalid request identifier" } })
+    return
+  }
+  const { id, method, params = {} } = request
+  const fail = (code, message) => reply({ id, error: { code, message } })
+  if (!params || typeof params !== "object" || Array.isArray(params)) return fail(-32602, "Parameters must be an object")
+  switch (method) {
+    case "initialize": {
+      const mimeTypes = params.capabilities?.extensions?.["io.modelcontextprotocol/ui"]?.mimeTypes
+      offersApps = Array.isArray(mimeTypes) && mimeTypes.includes("text/html;profile=mcp-app")
+      return reply({ id, result: {
+        protocolVersion: ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"].includes(params.protocolVersion) ? params.protocolVersion : "2025-11-25",
+        capabilities: { tools: {}, resources: {} },
+        serverInfo: { name: "codex-desktop-bridge", version },
+      } })
+    }
+    case "ping": return reply({ id, result: {} })
+    case "tools/list": return reply({ id, result: { tools: offersApps ? tools : [] } })
+    case "resources/list": return reply({ id, result: { resources: offersApps ? [{ uri: resourceUri, name: "Codex 后台桥接", mimeType: "text/html;profile=mcp-app" }] : [] } })
+    case "resources/read": {
+      if (!offersApps || params.uri !== resourceUri) return fail(-32602, "Resource not found")
+      return reply({ id, result: { contents: [{
+        uri: resourceUri,
+        mimeType: "text/html;profile=mcp-app",
+        text: html,
+        _meta: { "qoder/ui": { availableDisplayModes: ["fullscreen"], preferredDisplayMode: "fullscreen" } },
+      }] } })
+    }
+    case "tools/call": {
+      const args = params.arguments ?? {}
+      if (!args || typeof args !== "object" || Array.isArray(args)) return fail(-32602, "Tool arguments must be an object")
+      if (["open_bridge", "open_bridge_global", "open_bridge_thread"].includes(params.name) && Object.keys(args).length === 0) {
+        await refreshJobs()
+        return reply({ id, result: toolResult(snapshot(), "Codex 桥接已就绪。保持此页面存活，即可接收本机 Codex 的后台委派。") })
+      }
+      if (params.name === "bridge_poll" && Object.keys(args).length === 0) {
+        const job = await pickJob()
+        return reply({ id, result: toolResult(snapshot(job)) })
+      }
+      if (params.name === "bridge_mark_submitted" && typeof args.jobId === "string" && typeof args.sessionId === "string" && args.sessionId.length <= 128) {
+        const job = jobs.get(args.jobId)
+        if (!job || !["submitting", "running", "unknown"].includes(job.status) || !args.sessionId) {
+          return reply({ id, result: { isError: true, content: [{ type: "text", text: "任务状态不允许登记该会话。" }] } })
+        }
+        job.sessionId = args.sessionId
+        job.status = "running"
+        job.submittedAt = job.submittedAt || new Date().toISOString()
+        job.error = undefined
+        return reply({ id, result: toolResult(snapshot()) })
+      }
+      if (params.name === "bridge_mark_unconfirmed" && typeof args.jobId === "string" && typeof args.message === "string") {
+        const job = jobs.get(args.jobId)
+        if (!job || job.status !== "submitting") {
+          return reply({ id, result: { isError: true, content: [{ type: "text", text: "只有正在提交的任务可以标记为未确认。" }] } })
+        }
+        job.status = "unknown"
+        job.error = args.message.slice(0, 500)
+        return reply({ id, result: toolResult(snapshot()) })
+      }
+      return reply({ id, result: { isError: true, content: [{ type: "text", text: "工具名称或参数无效。" }] } })
+    }
+    default: return fail(-32601, "Method not supported")
+  }
+}
+
+const maxLineBytes = 1024 * 1024
+let buffer = Buffer.alloc(0)
+process.stdin.on("data", chunk => {
+  buffer = Buffer.concat([buffer, chunk])
+  let end
+  while ((end = buffer.indexOf(10)) !== -1) {
+    const line = buffer.subarray(0, end)
+    buffer = buffer.subarray(end + 1)
+    if (line.length > maxLineBytes) {
+      process.stderr.write("MCP request exceeds 1 MiB\n")
+      process.exit(1)
+    }
+    if (!line.toString("utf8").trim()) continue
+    let parsed
+    try {
+      parsed = JSON.parse(line.toString("utf8"))
+    } catch {
+      reply({ id: null, error: { code: -32700, message: "Invalid JSON" } })
+      continue
+    }
+    void handleRpc(parsed).catch(() => reply({ id: parsed.id ?? null, error: { code: -32603, message: "Internal error" } }))
+  }
+  if (buffer.length > maxLineBytes) {
+    process.stderr.write("MCP request exceeds 1 MiB\n")
+    process.exit(1)
+  }
+})

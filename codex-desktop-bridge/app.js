@@ -1,0 +1,246 @@
+const statusElement = document.querySelector("#status")
+const countsElement = document.querySelector("#counts")
+const jobsElement = document.querySelector("#jobs")
+const pending = new Map()
+const statusLabels = {
+  queued: "等待提交",
+  submitting: "正在提交",
+  running: "后台执行中",
+  completed: "已完成",
+  failed: "失败",
+  unknown: "状态未确认",
+}
+const submissionTimeoutMs = 12 * 60 * 60 * 1000
+let sequence = 0
+let closed = false
+let ready = false
+let polling = false
+let timer
+let hostCapabilities = {}
+
+const send = message => window.parent.postMessage({ jsonrpc: "2.0", ...message }, "*")
+
+function report(text, error = false) {
+  statusElement.textContent = text
+  statusElement.dataset.error = String(error)
+}
+
+function request(method, params, timeout = 20000) {
+  if (closed || pending.size >= 8) return Promise.reject(new Error("桥接页面不可用，请重新打开。"))
+  const id = `codex-bridge-${++sequence}`
+  return new Promise((resolve, reject) => {
+    const clock = setTimeout(() => {
+      pending.delete(id)
+      reject(new Error("请求结果未确认，不会自动重试写操作。"))
+    }, timeout)
+    pending.set(id, { resolve, reject, clock })
+    try {
+      send({ id, method, params })
+    } catch {
+      clearTimeout(clock)
+      pending.delete(id)
+      reject(new Error("无法连接 Qoder 宿主，请重新打开桥接页面。"))
+    }
+  })
+}
+
+function applyHostContext(context) {
+  if (["light", "dark"].includes(context?.theme)) document.documentElement.dataset.theme = context.theme
+}
+
+function jobElement(job) {
+  const article = document.createElement("article")
+  article.className = "job"
+  const head = document.createElement("div")
+  head.className = "job-head"
+  const id = document.createElement("span")
+  id.className = "job-id"
+  id.textContent = job.id
+  const state = document.createElement("span")
+  state.className = "badge"
+  state.textContent = statusLabels[job.status] || job.status
+  head.append(id, state)
+  article.append(head)
+  const workspace = document.createElement("p")
+  workspace.className = "job-meta"
+  workspace.textContent = job.workspace
+  article.append(workspace)
+  if (job.error) {
+    const error = document.createElement("p")
+    error.className = "job-result"
+    error.textContent = job.error
+    article.append(error)
+  }
+  if (job.result?.summary) {
+    const summary = document.createElement("p")
+    summary.className = "job-result"
+    summary.textContent = job.result.summary
+    article.append(summary)
+  }
+  if (job.sessionMode === "new" && job.sessionId && hostCapabilities.openLinks) {
+    const button = document.createElement("button")
+    button.type = "button"
+    button.textContent = "查看 Qoder 会话"
+    button.addEventListener("click", async () => {
+      try {
+        const params = new URLSearchParams({ sessionId: job.sessionId })
+        await request("ui/open-link", { url: `qoder-cn://chat/open?${params}` })
+      } catch {
+        report("无法打开该会话，请在 Qoder 任务列表中手动查找。", true)
+      }
+    })
+    article.append(button)
+  }
+  return article
+}
+
+function render(data) {
+  const jobs = Array.isArray(data?.jobs) ? data.jobs : []
+  const active = jobs.filter(job => ["queued", "submitting", "running"].includes(job.status)).length
+  countsElement.textContent = jobs.length ? `（${active} 个进行中，共显示 ${jobs.length} 个）` : ""
+  jobsElement.replaceChildren()
+  if (!jobs.length) {
+    const empty = document.createElement("p")
+    empty.className = "empty"
+    empty.textContent = "暂无委派任务"
+    jobsElement.append(empty)
+    return
+  }
+  for (const job of jobs) jobsElement.append(jobElement(job))
+}
+
+async function markUnconfirmed(jobId, message) {
+  try {
+    await request("tools/call", { name: "bridge_mark_unconfirmed", arguments: { jobId, message } })
+  } catch {
+    // The server expires an unacknowledged submission without requeueing it.
+  }
+}
+
+async function submitJob(job) {
+  const isNewSession = job.sessionMode === "new"
+  report(isNewSession
+    ? `正在等待 Qoder 创建后台会话 ${job.id.slice(0, 8)}。若出现授权弹窗，请选择允许或信任此插件。`
+    : `正在把任务 ${job.id.slice(0, 8)} 追加到当前 Qoder 会话…`)
+  const messageMeta = isNewSession
+    ? { target: "new", send: true, background: true }
+    : { target: "active", send: true }
+  const modes = hostCapabilities.experimental?.["qoder/message"]?.permissionModes
+  if (isNewSession && Array.isArray(modes) && modes.includes("acceptEdits")) messageMeta.permissionMode = "acceptEdits"
+  const messageCapabilities = hostCapabilities.experimental?.["qoder/message"]
+  if (isNewSession && !(messageCapabilities?.background && messageCapabilities?.sessionReceipt)) {
+    await markUnconfirmed(job.id, "当前 Qoder 会话不支持新建后台会话。请改用当前会话追加模式，或升级 Qoder。")
+    report("当前会话不支持新建后台任务，未自动改投其他会话。", true)
+    return
+  }
+  let result
+  try {
+    result = await request("ui/message", {
+      role: "user",
+      content: [{ type: "text", text: job.message }],
+      _meta: { "qoder/message": messageMeta },
+    }, submissionTimeoutMs)
+  } catch (error) {
+    await markUnconfirmed(job.id, `${error.message} 请检查 Qoder 是否已创建会话，不要直接重复提交。`)
+    report("提交结果未确认，请检查 Qoder 会话；未自动重试。", true)
+    return
+  }
+  const sessionId = isNewSession ? result?._meta?.["qoder/message"]?.sessionId : "active"
+  if (!sessionId) {
+    await markUnconfirmed(job.id, "Qoder 未返回会话 ID。请检查是否已创建会话，不要直接重复提交。")
+    report("提交结果未确认，请检查 Qoder 会话；未自动重试。", true)
+    return
+  }
+  const acknowledged = await request("tools/call", {
+    name: "bridge_mark_submitted",
+    arguments: { jobId: job.id, sessionId },
+  })
+  if (acknowledged?.isError) throw new Error("无法登记已提交的 Qoder 会话。")
+  report(isNewSession ? "任务已在后台运行，可以继续使用电脑。" : "任务已追加到当前 Qoder 会话。")
+}
+
+async function poll() {
+  if (closed || !ready || polling) return
+  polling = true
+  try {
+    const result = await request("tools/call", { name: "bridge_poll", arguments: {} })
+    if (result?.isError) throw new Error("桥接服务拒绝了状态请求。")
+    render(result?.structuredContent)
+    const job = result?.structuredContent?.job
+    if (job) await submitJob(job)
+    else report("桥接已连接，等待 Codex 委派。")
+  } catch (error) {
+    report(error.message, true)
+  } finally {
+    polling = false
+    if (!closed) timer = setTimeout(poll, 1500)
+  }
+}
+
+function receive(event) {
+  if (event.source !== window.parent || closed) return
+  const message = event.data
+  if (!message || message.jsonrpc !== "2.0" || typeof message !== "object") return
+  if (!message.method && pending.has(message.id)) {
+    const task = pending.get(message.id)
+    if (!("error" in message) && !("result" in message)) return
+    pending.delete(message.id)
+    clearTimeout(task.clock)
+    if (message.error) task.reject(new Error(message.error.message || "Qoder 宿主未完成请求。"))
+    else task.resolve(message.result)
+    return
+  }
+  if (message.method === "ui/notifications/tool-result") {
+    render(message.params?.structuredContent)
+  } else if (message.method === "ui/notifications/host-context-changed") {
+    applyHostContext(message.params)
+  } else if (message.id !== undefined) {
+    if (message.method === "ping") send({ id: message.id, result: {} })
+    else if (message.method === "ui/resource-teardown") {
+      send({ id: message.id, result: {} })
+      dispose()
+    } else send({ id: message.id, error: { code: -32601, message: "Method not supported" } })
+  }
+}
+
+function dispose() {
+  if (closed) return
+  closed = true
+  clearTimeout(timer)
+  for (const task of pending.values()) {
+    clearTimeout(task.clock)
+    task.reject(new Error("桥接页面已关闭。"))
+  }
+  pending.clear()
+  window.removeEventListener("message", receive)
+  window.removeEventListener("pagehide", dispose)
+  report("桥接页面已关闭")
+}
+
+window.addEventListener("message", receive)
+window.addEventListener("pagehide", dispose)
+
+if (window.parent === window) {
+  report("请在 Qoder Desktop CN 的会话侧边栏中打开此插件。", true)
+} else {
+  request("ui/initialize", {
+    protocolVersion: "2026-01-26",
+    appInfo: { name: "codex-desktop-bridge", version: "0.2.1" },
+    appCapabilities: { availableDisplayModes: ["fullscreen"] },
+  }).then(result => {
+    if (closed) return
+    if (result?.protocolVersion !== "2026-01-26") throw new Error("Qoder MCP Apps 协议版本不匹配。")
+    hostCapabilities = result.hostCapabilities || {}
+    applyHostContext(result.hostContext)
+    ready = Boolean(hostCapabilities.serverTools && hostCapabilities.message)
+    send({ method: "ui/notifications/initialized", params: {} })
+    if (!ready) {
+      report("当前 Qoder 会话不支持消息投递。请在本地工作区的会话侧边栏中打开，并升级 Qoder。", true)
+      return
+    }
+    report("桥接已连接，等待 Codex 委派。")
+    void poll()
+  }).catch(error => {
+    if (!closed) report(error.message, true)
+  })
+}
