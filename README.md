@@ -62,7 +62,7 @@ Codex 读回结果并独立检查 diff 与测试
 
 ### 1. 安装 Qoder 插件
 
-从 GitHub Releases 下载 `codex-desktop-bridge-<版本>.zip`，在 Qoder Desktop CN 的扩展/插件界面选择安装本地扩展包并启用；如果你的 Qoder 版本只支持目录安装，则解压压缩包后选择 `codex-desktop-bridge` 目录。安装后确认 MCP 服务连接成功（版本 0.2.1）。
+从 GitHub Releases 下载 `codex-desktop-bridge-<版本>.zip`，在 Qoder Desktop CN 的扩展/插件界面选择安装本地扩展包并启用；如果你的 Qoder 版本只支持目录安装，则解压压缩包后选择 `codex-desktop-bridge` 目录。安装后确认 MCP 服务连接成功（版本 0.2.2）。
 
 也可以直接从源码目录安装 `codex-desktop-bridge/`。
 

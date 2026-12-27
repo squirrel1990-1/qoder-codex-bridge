@@ -4,7 +4,7 @@ import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/prom
 import os from "node:os"
 import path from "node:path"
 
-const version = "0.2.1"
+const version = "0.2.2"
 const resourceUri = "ui://codex-desktop-bridge/main.html"
 const bridgeHome = path.resolve(process.env.QODER_CODEX_BRIDGE_HOME || path.join(os.homedir(), ".qoder-codex-bridge"))
 const listenerPath = path.join(bridgeHome, "listener.json")
@@ -129,7 +129,7 @@ async function refreshJob(job) {
     job.status = "unknown"
     job.error = "提交状态未确认。请检查 Qoder 会话；为避免重复执行，不会自动重试。"
   }
-  if (["queued", "submitting", "completed", "failed"].includes(job.status)) return
+  if (["queued", "completed", "failed"].includes(job.status)) return
   try {
     const info = await stat(job.resultPath)
     if (info.size > maxResultBytes) throw new Error("结果文件超过 512 KiB")

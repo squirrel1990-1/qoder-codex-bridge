@@ -154,6 +154,22 @@ try {
   }, "structured result")
   assert.equal(completed.result.summary, "Fixture completed.")
   assert.equal(completed.sessionId, "test-session")
+  const pickedWithoutReceipt = await rpc("tools/call", { name: "bridge_poll", arguments: {} })
+  const noReceiptJob = pickedWithoutReceipt.structuredContent.job
+  assert.equal(noReceiptJob.id, explicitNew.body.id)
+  assert.equal(noReceiptJob.status, "submitting")
+  await writeFile(explicitNew.body.resultPath, JSON.stringify({
+    status: "completed",
+    summary: "Completed without a submission receipt.",
+    changedFiles: [],
+    tests: [],
+    remainingIssues: [],
+  }))
+  const noReceiptCompleted = await waitFor(async () => {
+    const response = await http(connection, "GET", `/jobs/${noReceiptJob.id}`)
+    return response.body.status === "completed" ? response.body : null
+  }, "result without submission receipt")
+  assert.equal(noReceiptCompleted.result.summary, "Completed without a submission receipt.")
   if (process.env.QODER_DELEGATE_CLIENT) {
     const client = spawnSync("python", [
       "-I",
