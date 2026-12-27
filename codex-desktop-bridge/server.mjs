@@ -1,15 +1,22 @@
 import { createServer } from "node:http"
+import { spawn } from "node:child_process"
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
-import { readFileSync, renameSync, writeFileSync } from "node:fs"
+import { closeSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 
-const version = "0.5.0"
+const version = "0.6.0"
 const resourceUri = "ui://codex-desktop-bridge/main.html"
 const bridgeHome = path.resolve(process.env.QODER_CODEX_BRIDGE_HOME || path.join(os.homedir(), ".qoder-codex-bridge"))
 const listenerPath = path.join(bridgeHome, "listener.json")
 const storePath = path.join(bridgeHome, "jobs.json")
+const codexHome = path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"))
+const notifyConfigPath = path.join(codexHome, "qoder-notify-config.json")
+const notifyPidPath = path.join(codexHome, "qoder-notify.pid")
+const notifyLogPath = path.join(codexHome, "qoder-notify.log")
+const notifyHelper = path.resolve(process.env.QODER_CODEX_NOTIFY_HELPER || path.join(codexHome, "skills", "delegate-to-qoder", "scripts", "qoder_notify.py"))
+const notifyPython = process.env.QODER_CODEX_NOTIFY_PYTHON || "python"
 const token = randomBytes(32).toString("base64url")
 const jobs = new Map()
 const requestIndex = new Map()
@@ -47,6 +54,42 @@ const tools = [
     inputSchema: emptySchema,
     annotations: { readOnlyHint: true },
     _meta: { ui: { resourceUri, visibility: ["app"] }, "qoder/ui": { entrypoints: [{ type: "thread" }] } },
+  },
+  {
+    name: "bridge_codex_notify_status",
+    description: "读取 Codex 会话列表和完成回调状态，仅供桥接页面调用。",
+    inputSchema: emptySchema,
+    annotations: { readOnlyHint: true },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  {
+    name: "bridge_codex_notify_configure",
+    description: "配置目标 Codex 会话和完成回调模式，仅供桥接页面调用。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        thread: { type: "string", minLength: 1, maxLength: 200 },
+        mode: { type: "string", enum: ["resume", "queue"] },
+      },
+      required: ["thread", "mode"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  {
+    name: "bridge_codex_notify_start",
+    description: "启动 Qoder 到 Codex 的完成回调，仅供桥接页面调用。",
+    inputSchema: emptySchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  {
+    name: "bridge_codex_notify_stop",
+    description: "停止 Qoder 到 Codex 的完成回调，仅供桥接页面调用。",
+    inputSchema: emptySchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    _meta: { ui: { visibility: ["app"] } },
   },
   {
     name: "bridge_submit",
@@ -293,6 +336,117 @@ function validateText(value, name, maxLength, required) {
     throw httpError(400, `${name} 长度或格式无效`)
   }
   return value
+}
+
+function readJsonFile(filePath) {
+  try {
+    return JSON.parse(readFileSync(filePath, "utf8"))
+  } catch {
+    return null
+  }
+}
+
+function codexSessions() {
+  let text
+  try {
+    text = readFileSync(path.join(codexHome, "session_index.jsonl"), "utf8")
+  } catch {
+    return []
+  }
+  const byId = new Map()
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    try {
+      const value = JSON.parse(line)
+      if (typeof value.id !== "string" || !value.id) continue
+      byId.set(value.id, {
+        id: value.id,
+        name: typeof value.thread_name === "string" && value.thread_name ? value.thread_name : value.id,
+        updatedAt: typeof value.updated_at === "string" ? value.updated_at : "",
+      })
+    } catch {}
+  }
+  return [...byId.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 100)
+}
+
+function notifyStatus() {
+  const config = readJsonFile(notifyConfigPath) || {}
+  let pid = 0
+  try {
+    pid = Number(readFileSync(notifyPidPath, "utf8").trim())
+  } catch {}
+  const running = Number.isInteger(pid) && pid > 0 && processAlive(pid)
+  return {
+    configured: typeof config.thread === "string" && Boolean(config.thread.trim()),
+    thread: typeof config.thread === "string" ? config.thread : "",
+    mode: config.mode === "queue" ? "queue" : "resume",
+    codexPath: typeof config.codexPath === "string" ? config.codexPath : "",
+    running,
+    pid: running ? pid : null,
+    logPath: notifyLogPath,
+    sessions: codexSessions(),
+  }
+}
+
+function runNotifyHelper(args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(notifyPython, ["-I", notifyHelper, ...args], {
+      env: { ...process.env, CODEX_HOME: codexHome, QODER_CODEX_BRIDGE_HOME: bridgeHome },
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    })
+    let output = ""
+    child.stdout.on("data", chunk => { output = `${output}${chunk}`.slice(-8000) })
+    child.stderr.on("data", chunk => { output = `${output}${chunk}`.slice(-8000) })
+    child.once("error", reject)
+    child.once("exit", code => code === 0 ? resolve(output) : reject(new Error(output.trim() || `通知器配置命令返回 ${code}`)))
+  })
+}
+
+async function startNotify() {
+  const current = notifyStatus()
+  if (current.running) return current
+  if (!current.configured) throw new Error("请先选择并保存目标 Codex 会话。")
+  await mkdir(codexHome, { recursive: true })
+  const logFd = openSync(notifyLogPath, "a")
+  const child = spawn(notifyPython, ["-I", notifyHelper, "run"], {
+    env: { ...process.env, CODEX_HOME: codexHome, QODER_CODEX_BRIDGE_HOME: bridgeHome },
+    detached: true,
+    stdio: ["ignore", logFd, logFd],
+    windowsHide: true,
+  })
+  await new Promise((resolve, reject) => {
+    child.once("spawn", resolve)
+    child.once("error", reject)
+  })
+  child.unref()
+  closeSync(logFd)
+  writeFileSync(notifyPidPath, String(child.pid), { mode: 0o600 })
+  return notifyStatus()
+}
+
+async function stopNotify() {
+  const current = notifyStatus()
+  if (current.pid) process.kill(current.pid)
+  for (let attempt = 0; attempt < 20 && processAlive(current.pid); attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  if (current.pid && processAlive(current.pid)) throw new Error("通知器进程尚未停止。")
+  try {
+    unlinkSync(notifyPidPath)
+  } catch {}
+  return notifyStatus()
+}
+
+async function configureNotify(thread, mode) {
+  if (typeof thread !== "string" || !thread.trim() || thread.length > 200 || !["resume", "queue"].includes(mode)) {
+    throw new Error("Codex 会话或回调模式无效。")
+  }
+  const wasRunning = notifyStatus().running
+  if (wasRunning) await stopNotify()
+  await runNotifyHelper(["configure", "--thread", thread.trim(), "--mode", mode, "--jobs-path", storePath])
+  if (wasRunning) await startNotify()
+  return notifyStatus()
 }
 
 function persistJobs() {
@@ -559,6 +713,19 @@ async function handleRpc(request) {
       if (["open_bridge", "open_bridge_global", "open_bridge_thread"].includes(params.name) && Object.keys(args).length === 0) {
         await refreshJobs()
         return reply({ id, result: toolResult(snapshot(), "Codex 桥接已就绪。保持此页面存活，即可接收本机 Codex 的后台委派。") })
+      }
+      if (["bridge_codex_notify_status", "bridge_codex_notify_configure", "bridge_codex_notify_start", "bridge_codex_notify_stop"].includes(params.name)) {
+        try {
+          let value
+          if (params.name === "bridge_codex_notify_status" && Object.keys(args).length === 0) value = notifyStatus()
+          else if (params.name === "bridge_codex_notify_configure") value = await configureNotify(args.thread, args.mode)
+          else if (params.name === "bridge_codex_notify_start" && Object.keys(args).length === 0) value = await startNotify()
+          else if (params.name === "bridge_codex_notify_stop" && Object.keys(args).length === 0) value = await stopNotify()
+          else throw new Error("工具参数无效。")
+          return reply({ id, result: toolResult(value, "Codex 完成回调状态已更新。") })
+        } catch (error) {
+          return reply({ id, result: { isError: true, content: [{ type: "text", text: error.message }] } })
+        }
       }
       if (params.name === "bridge_submit") {
         try {

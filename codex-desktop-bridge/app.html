@@ -75,6 +75,28 @@ footer { margin-top:20px; color:var(--muted); font-size:12px; }
 </div>
 </form>
 </section>
+<h2>Codex 完成回调</h2>
+<section class="panel">
+<form id="notify-form">
+<label>目标 Codex 会话
+<input id="codex-thread" list="codex-thread-options" placeholder="选择会话或输入 UUID / 精确名称" autocomplete="off">
+<datalist id="codex-thread-options"></datalist>
+<small class="muted">只读取本机 Codex 会话名称和 UUID，不读取聊天正文。</small>
+</label>
+<label>回调模式
+<select id="codex-notify-mode">
+<option value="resume">完成后恢复 Codex 会话并自动审查</option>
+<option value="queue">只排队消息，不立即启动模型</option>
+</select>
+</label>
+<div class="form-actions">
+<button id="save-notify" type="submit">保存并应用</button>
+<button id="toggle-notify" type="button" disabled>启动回调</button>
+<p id="notify-status" role="status" aria-live="polite">正在读取回调状态…</p>
+</div>
+<p class="muted">自动恢复会带入 Codex 会话上下文并消耗额度；queue 模式只排队消息。更换配置时，运行中的通知器会自动重启。</p>
+</form>
+</section>
 <h2>任务 <span id="counts" class="muted"></span></h2>
 <section id="jobs" aria-live="polite"><p class="empty">暂无委派任务</p></section>
 <footer>任务历史保存在本机并在重启后恢复；重启前执行中的任务只标记为状态待确认，不会自动重发。已接受的 Qoder 会话不能从这里取消。</footer>

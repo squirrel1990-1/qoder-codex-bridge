@@ -42,6 +42,7 @@ Codex 读回结果并独立检查 diff 与测试
 ## 特性
 
 - **可视化控制面板**：可在桥接页面直接填写工作区、任务和验收标准，选择当前会话或新后台会话，加入队列并查看自动刷新的执行状态与结果摘要。
+- **可选原会话完成回调**：Codex 侧通知器可在 Qoder 完成后调用官方 `codex exec resume`，向指定 Codex 会话发送结果路径并恢复审查；也可仅使用 `codex queue` 排队消息，不立即启动模型。
 - **两种结果获取模式**：默认 `poll` 每 2 秒轮询；`--mode stream` 通过 SSE 长连接由插件主动推送完成事件，延迟近乎即时，但 Codex 仍需保持等待进程在线。
 - **默认复用当前会话**：`sessionMode` 默认 `active`，后续委派追加到打开桥接页面的当前 Qoder 会话；只有显式指定 `new` 才新建后台会话。
 - **不模拟键鼠**：通过 Qoder 官方 `ui/message` 能力发送任务，不读屏、不点击、不占用前台窗口。
@@ -64,7 +65,7 @@ Codex 读回结果并独立检查 diff 与测试
 
 ### 1. 安装 Qoder 插件
 
-从 GitHub Releases 下载 `codex-desktop-bridge-<版本>.zip`，在 Qoder Desktop CN 的扩展/插件界面选择安装本地扩展包并启用；如果你的 Qoder 版本只支持目录安装，则解压压缩包后选择 `codex-desktop-bridge` 目录。安装后确认 MCP 服务连接成功（版本 0.5.0）。
+从 GitHub Releases 下载 `codex-desktop-bridge-<版本>.zip`，在 Qoder Desktop CN 的扩展/插件界面选择安装本地扩展包并启用；如果你的 Qoder 版本只支持目录安装，则解压压缩包后选择 `codex-desktop-bridge` 目录。安装后确认 MCP 服务连接成功（版本 0.6.0）。
 
 也可以直接从源码目录安装 `codex-desktop-bridge/`。
 
@@ -168,6 +169,34 @@ python client.py status "<任务 ID>"
 ```
 
 `status` 只能是 `completed` 或 `failed`，结果文件最大 512 KiB，并应保持稳定、可复核。
+
+### Qoder 完成后主动通知 Codex 会话
+
+插件 0.6.0+ 可直接在“Codex 完成回调”面板列出并选择本机 Codex 会话，然后选择模式、保存并启动，无需手动敲命令。会话列表只读取名称和 UUID，不读取聊天正文。
+
+插件 0.5.0+ 已持久化任务，配套 Codex 通知器监听完成事件，并通过 Codex Desktop 自带 CLI 的 `exec resume` 向指定会话发送消息、恢复执行。这样 Codex 不必一直保持 `wait` 进程。
+
+也可以使用命令行配置：
+
+```bash
+python delegate-to-qoder/scripts/qoder_notify.py configure --thread "<Codex会话UUID或精确名称>" --mode resume
+```
+
+发送一条不需要工具操作的连通性测试：
+
+```bash
+python delegate-to-qoder/scripts/qoder_notify.py test
+```
+
+确认无误后持续运行：
+
+```bash
+python delegate-to-qoder/scripts/qoder_notify.py run
+```
+
+首次启动会跳过已有历史完成任务，只通知之后新完成的任务。`completed` 和 `failed` 都会通知；消息包含任务 ID、工作区和结果路径，并要求 Codex 独立审查。通知失败不会自动重试，可用 `notify "<任务ID>"` 手动重发。
+
+> 回调使用 Codex 会话当前模型并可能启动一轮审查，因此会消耗 Codex 额度；恢复长会话时还会带入其上下文。若只想排队消息、之后手动处理，可在配置时使用 `--mode queue`，不立即启动模型。通知器需要保持运行；是否启用以及通知哪个会话由用户明确配置。
 
 ## 安全与边界
 

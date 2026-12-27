@@ -8,6 +8,13 @@ const promptInput = document.querySelector("#prompt")
 const acceptanceInput = document.querySelector("#acceptance")
 const submitTaskButton = document.querySelector("#submit-task")
 const formStatusElement = document.querySelector("#form-status")
+const notifyForm = document.querySelector("#notify-form")
+const codexThreadInput = document.querySelector("#codex-thread")
+const codexThreadOptions = document.querySelector("#codex-thread-options")
+const codexNotifyMode = document.querySelector("#codex-notify-mode")
+const saveNotifyButton = document.querySelector("#save-notify")
+const toggleNotifyButton = document.querySelector("#toggle-notify")
+const notifyStatusElement = document.querySelector("#notify-status")
 const pending = new Map()
 const statusLabels = {
   queued: "等待提交",
@@ -25,6 +32,12 @@ let polling = false
 let timer
 let hostCapabilities = {}
 let panelSubmission = null
+let notifyRunning = false
+let notifyConfigured = false
+let notifyBusy = false
+let notifyLoading = false
+let notifyDirty = false
+let notifyTimer
 
 try {
   workspaceInput.value = localStorage.getItem("codex-bridge-workspace") || ""
@@ -177,6 +190,93 @@ async function enqueueFromPanel(event) {
 
 formElement.addEventListener("submit", enqueueFromPanel)
 
+function notifyReport(text, error = false) {
+  notifyStatusElement.textContent = text
+  notifyStatusElement.dataset.error = String(error)
+}
+
+function renderNotify(data, force = false) {
+  const sessions = Array.isArray(data?.sessions) ? data.sessions : []
+  codexThreadOptions.replaceChildren()
+  for (const session of sessions) {
+    const option = document.createElement("option")
+    option.value = session.id
+    option.label = `${session.name} · ${session.id}`
+    codexThreadOptions.append(option)
+  }
+  if (force || !notifyDirty) {
+    codexThreadInput.value = data?.thread || ""
+    codexNotifyMode.value = data?.mode === "queue" ? "queue" : "resume"
+    notifyDirty = false
+  }
+  notifyConfigured = Boolean(data?.configured)
+  notifyRunning = Boolean(data?.running)
+  toggleNotifyButton.textContent = notifyRunning ? "停止回调" : "启动回调"
+  saveNotifyButton.disabled = notifyBusy
+  toggleNotifyButton.disabled = notifyBusy || (!notifyRunning && !notifyConfigured)
+  const target = sessions.find(session => session.id === data?.thread)?.name || data?.thread || "未配置"
+  notifyReport(notifyRunning ? `运行中 · ${target}` : notifyConfigured ? `已配置未启动 · ${target}` : "请选择 Codex 会话并保存。")
+}
+
+async function callNotifyTool(name, args = {}) {
+  const result = await request("tools/call", { name, arguments: args })
+  if (result?.isError) throw new Error(result.content?.[0]?.text || "Codex 回调控制失败。")
+  return result?.structuredContent
+}
+
+async function refreshNotifyStatus() {
+  if (!ready || notifyBusy || notifyLoading) return
+  notifyLoading = true
+  try {
+    renderNotify(await callNotifyTool("bridge_codex_notify_status"))
+  } catch (error) {
+    notifyReport(error.message, true)
+  } finally {
+    notifyLoading = false
+  }
+}
+
+notifyForm.addEventListener("submit", async event => {
+  event.preventDefault()
+  if (notifyBusy) return
+  const thread = codexThreadInput.value.trim()
+  if (!thread) {
+    notifyReport("请选择或输入目标 Codex 会话。", true)
+    return
+  }
+  notifyBusy = true
+  saveNotifyButton.disabled = true
+  toggleNotifyButton.disabled = true
+  try {
+    const data = await callNotifyTool("bridge_codex_notify_configure", { thread, mode: codexNotifyMode.value })
+    renderNotify(data, true)
+  } catch (error) {
+    notifyReport(error.message, true)
+  } finally {
+    notifyBusy = false
+    saveNotifyButton.disabled = false
+    toggleNotifyButton.disabled = !notifyRunning && !notifyConfigured
+  }
+})
+
+toggleNotifyButton.addEventListener("click", async () => {
+  if (notifyBusy) return
+  notifyBusy = true
+  toggleNotifyButton.disabled = true
+  try {
+    const data = await callNotifyTool(notifyRunning ? "bridge_codex_notify_stop" : "bridge_codex_notify_start")
+    renderNotify(data, true)
+  } catch (error) {
+    notifyReport(error.message, true)
+  } finally {
+    notifyBusy = false
+    toggleNotifyButton.disabled = !notifyRunning && !notifyConfigured
+  }
+})
+
+codexThreadInput.addEventListener("input", () => { notifyDirty = true })
+codexNotifyMode.addEventListener("change", () => { notifyDirty = true })
+
 async function markUnconfirmed(jobId, message) {
   try {
     await request("tools/call", { name: "bridge_mark_unconfirmed", arguments: { jobId, message } })
@@ -275,6 +375,7 @@ function dispose() {
   if (closed) return
   closed = true
   clearTimeout(timer)
+  clearInterval(notifyTimer)
   for (const task of pending.values()) {
     clearTimeout(task.clock)
     task.reject(new Error("桥接页面已关闭。"))
@@ -294,7 +395,7 @@ if (window.parent === window) {
 } else {
   request("ui/initialize", {
     protocolVersion: "2026-01-26",
-    appInfo: { name: "codex-desktop-bridge", version: "0.5.0" },
+    appInfo: { name: "codex-desktop-bridge", version: "0.6.0" },
     appCapabilities: { availableDisplayModes: ["fullscreen"] },
   }).then(result => {
     if (closed) return
@@ -306,11 +407,14 @@ if (window.parent === window) {
     send({ method: "ui/notifications/initialized", params: {} })
     if (!ready) {
       formReport("当前会话不支持消息投递。", true)
+      notifyReport("桥接不可用，无法控制 Codex 回调。", true)
       report("当前 Qoder 会话不支持消息投递。请在本地工作区的会话侧边栏中打开，并升级 Qoder。", true)
       return
     }
     formReport("可手动提交任务，也可等待 Codex 委派。")
     report("桥接已连接，等待 Codex 委派。")
+    void refreshNotifyStatus()
+    notifyTimer = setInterval(refreshNotifyStatus, 5000)
     void poll()
   }).catch(error => {
     if (!closed) report(error.message, true)

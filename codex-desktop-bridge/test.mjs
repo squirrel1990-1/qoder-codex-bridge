@@ -8,7 +8,16 @@ import { fileURLToPath } from "node:url"
 const root = await mkdtemp(path.join(os.tmpdir(), "codex-desktop-bridge-test-"))
 const workspace = path.join(root, "workspace")
 const bridgeHome = path.join(root, "bridge-home")
+const codexHome = path.join(root, "codex-home")
+const fakeCodex = path.join(root, "fake-codex.exe")
+const notifyHelper = fileURLToPath(new URL("../delegate-to-qoder/scripts/qoder_notify.py", import.meta.url))
 await mkdir(workspace)
+await mkdir(codexHome, { recursive: true })
+await writeFile(fakeCodex, "")
+await writeFile(path.join(codexHome, "session_index.jsonl"), [
+  JSON.stringify({ id: "session-a", thread_name: "Alpha session", updated_at: "2026-12-27T01:00:00Z" }),
+  JSON.stringify({ id: "session-b", thread_name: "Beta session", updated_at: "2026-12-27T02:00:00Z" }),
+].join("\n") + "\n")
 const pending = new Map()
 const errors = []
 let sequence = 0
@@ -19,7 +28,13 @@ let exited
 function startServer() {
   stdout = ""
   child = spawn(process.execPath, [fileURLToPath(new URL("./server.mjs", import.meta.url))], {
-    env: { ...process.env, QODER_CODEX_BRIDGE_HOME: bridgeHome },
+    env: {
+      ...process.env,
+      QODER_CODEX_BRIDGE_HOME: bridgeHome,
+      CODEX_HOME: codexHome,
+      CODEX_CLI_PATH: fakeCodex,
+      QODER_CODEX_NOTIFY_HELPER: notifyHelper,
+    },
     stdio: ["pipe", "pipe", "pipe"],
   })
   exited = new Promise(resolve => child.once("exit", resolve))
@@ -50,7 +65,7 @@ function rpc(method, params) {
     const clock = setTimeout(() => {
       pending.delete(id)
       reject(new Error(`RPC timeout: ${method}`))
-    }, 5000)
+    }, 10000)
     pending.set(id, { resolve, reject, clock })
     child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`)
   })
@@ -102,14 +117,18 @@ try {
   assert.equal(globalEntrypoint?._meta?.["qoder/ui"]?.entrypoints?.[0]?.type, "global")
   const panelSubmit = listed.tools.find(tool => tool.name === "bridge_submit")
   assert.deepEqual(panelSubmit?._meta?.ui?.visibility, ["app"])
+  assert.ok(listed.tools.some(tool => tool.name === "bridge_codex_notify_status"))
   const resource = await rpc("resources/read", { uri: "ui://codex-desktop-bridge/main.html" })
   assert.match(resource.contents[0].text, /Codex 后台桥接/)
   assert.match(resource.contents[0].text, /id="task-form"/)
   assert.match(resource.contents[0].text, /新建委派任务/)
+  assert.match(resource.contents[0].text, /id="notify-form"/)
+  assert.match(resource.contents[0].text, /Codex 完成回调/)
   const appSource = await readFile(new URL("./app.js", import.meta.url), "utf8")
   assert.match(appSource, /target: "active"/)
   assert.match(appSource, /job\.sessionMode === "new"/)
   assert.match(appSource, /name: "bridge_submit"/)
+  assert.match(appSource, /bridge_codex_notify_status/)
   const submission = {
     requestId: "test-request-0001",
     workspace,
@@ -326,13 +345,31 @@ try {
     assert.equal(streamClient.status, 0, streamClient.stderr)
     assert.equal(JSON.parse(streamClient.stdout).result.summary, "Pushed stream fixture.")
   }
-  console.log("PASS: discovery, authentication, idempotent submission, MCP pickup, session receipt, result collection, SSE push, panel control, and restart persistence")
+  const initialNotify = await rpc("tools/call", { name: "bridge_codex_notify_status", arguments: {} })
+  assert.equal(initialNotify.structuredContent.configured, false)
+  assert.equal(initialNotify.structuredContent.sessions[0].id, "session-b")
+  const configuredNotify = await rpc("tools/call", {
+    name: "bridge_codex_notify_configure",
+    arguments: { thread: "session-b", mode: "queue" },
+  })
+  assert.equal(configuredNotify.structuredContent.configured, true)
+  assert.equal(configuredNotify.structuredContent.mode, "queue")
+  const startedNotify = await rpc("tools/call", { name: "bridge_codex_notify_start", arguments: {} })
+  assert.equal(startedNotify.structuredContent.running, true)
+  assert.ok(startedNotify.structuredContent.pid)
+  const stoppedNotify = await rpc("tools/call", { name: "bridge_codex_notify_stop", arguments: {} })
+  assert.equal(stoppedNotify.structuredContent.running, false)
+  console.log("PASS: discovery, authentication, idempotent submission, MCP pickup, session receipt, result collection, SSE push, panel control, restart persistence, and Codex callback control")
 } catch (error) {
   console.error(error.message)
   if (errors.length) console.error(errors.join("").slice(-2000))
   process.exitCode = 1
 } finally {
   clearTimeout(watchdog)
+  try {
+    const pid = Number(await readFile(path.join(codexHome, "qoder-notify.pid"), "utf8"))
+    if (pid) process.kill(pid)
+  } catch {}
   child.kill()
   await exited
   await rm(root, { recursive: true, force: true })

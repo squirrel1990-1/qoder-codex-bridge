@@ -46,6 +46,10 @@ python "<skill-dir>/scripts/qoder_delegate.py" status "<任务 ID>"
 
 等待超时或本地中断等待不等于 Qoder 任务已停止。使用原任务 ID 继续等待，不要重复提交。
 
+## 可选原会话完成回调
+
+如果用户已明确配置并运行 `scripts/qoder_notify.py`，Qoder 任务进入 `completed/failed` 后，通知器会通过 Codex 官方 `codex exec resume` 向用户指定的 Codex 会话发送结果路径并恢复审查；用户也可选择仅 `codex queue` 排队消息、不立即启动模型。不要自行选择目标会话、启动常驻通知器或修改其配置；目标会话和是否启用由用户决定。该回调会产生一次 Codex 模型调用，不能把它当作免费通知。
+
 ## 审查执行结果
 
 把 Qoder 返回的 JSON 视为工作报告，而不是正确性证明。Codex 必须检查实际 diff、修改范围和测试证据，运行必要的独立验证，并向用户区分：

@@ -41,6 +41,16 @@ Codex / qoder_delegate.py
 
 面板提交与 Codex HTTP 提交共用同一个幂等队列。提交响应未确认时，先检查任务列表；相同内容的重试会复用请求 ID。当前 Qoder 宿主不支持从面板取消已经接受的会话。
 
+## Codex 完成回调
+
+0.6.0 起可直接在面板选择目标 Codex 会话：
+
+1. 在“Codex 完成回调”区域选择会话 UUID 或精确名称；列表只读取本机 Codex 会话索引，不读取聊天正文。
+2. 选择 `resume`（完成后恢复会话并自动审查）或 `queue`（只排队消息，不立即启动模型）。
+3. 点击“保存并应用”，再点击“启动回调”。更换配置时，运行中的通知器会自动重启。
+
+该功能复用 `delegate-to-qoder/scripts/qoder_notify.py`，因此需要安装配套 Codex Skill、Python 3.10+ 和支持 `exec resume` 的 Codex CLI。自动恢复会消耗 Codex 额度；通知器停止后不影响 Qoder 执行任务，只是不再主动回调。
+
 ## Codex 侧调用
 
 配套的 `delegate-to-qoder` Skill 位于同级源码目录。直接使用脚本时：
@@ -100,7 +110,7 @@ python scripts/qoder_delegate.py wait "<任务 ID>" --mode stream --timeout 1800
 
 ## 开发验证
 
-需要 Node.js 22 或更高版本，无第三方依赖：
+需要 Node.js 22 或更高版本，无第三方 Node 依赖；回调控制集成测试还需要 Python 3.10+：
 
 ```bash
 npm run check
