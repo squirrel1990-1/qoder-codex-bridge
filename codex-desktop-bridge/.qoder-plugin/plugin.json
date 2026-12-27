@@ -1,7 +1,7 @@
 {
   "name": "codex-desktop-bridge",
   "displayName": "Codex 后台桥接",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "让本机 Codex 通过回环接口向 Qoder Desktop CN 提交后台任务并读取结构化结果。",
   "author": { "name": "韩泽宇" },
   "keywords": ["qoder-plugin", "codex", "background-task"]

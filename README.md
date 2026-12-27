@@ -41,6 +41,7 @@ Codex 读回结果并独立检查 diff 与测试
 
 ## 特性
 
+- **两种结果获取模式**：默认 `poll` 每 2 秒轮询；`--mode stream` 通过 SSE 长连接由插件主动推送完成事件，延迟近乎即时，但 Codex 仍需保持等待进程在线。
 - **默认复用当前会话**：`sessionMode` 默认 `active`，后续委派追加到打开桥接页面的当前 Qoder 会话；只有显式指定 `new` 才新建后台会话。
 - **不模拟键鼠**：通过 Qoder 官方 `ui/message` 能力发送任务，不读屏、不点击、不占用前台窗口。
 - **本地且最小暴露**：服务只绑定 `127.0.0.1`，要求随机 Bearer 密钥并拒绝带 `Origin` 的浏览器跨源请求。
@@ -62,7 +63,7 @@ Codex 读回结果并独立检查 diff 与测试
 
 ### 1. 安装 Qoder 插件
 
-从 GitHub Releases 下载 `codex-desktop-bridge-<版本>.zip`，在 Qoder Desktop CN 的扩展/插件界面选择安装本地扩展包并启用；如果你的 Qoder 版本只支持目录安装，则解压压缩包后选择 `codex-desktop-bridge` 目录。安装后确认 MCP 服务连接成功（版本 0.2.2）。
+从 GitHub Releases 下载 `codex-desktop-bridge-<版本>.zip`，在 Qoder Desktop CN 的扩展/插件界面选择安装本地扩展包并启用；如果你的 Qoder 版本只支持目录安装，则解压压缩包后选择 `codex-desktop-bridge` 目录。安装后确认 MCP 服务连接成功（版本 0.3.0）。
 
 也可以直接从源码目录安装 `codex-desktop-bridge/`。
 
@@ -129,6 +130,12 @@ python delegate-to-qoder/scripts/qoder_delegate.py submit \
 
 python delegate-to-qoder/scripts/qoder_delegate.py wait "<任务 ID>" --timeout 1800
 python delegate-to-qoder/scripts/qoder_delegate.py status "<任务 ID>"
+```
+
+默认 `poll` 模式每 2 秒轮询。需要插件主动推送完成事件时，使用 SSE 长连接：
+
+```bash
+python delegate-to-qoder/scripts/qoder_delegate.py wait "<任务 ID>" --mode stream --timeout 1800
 ```
 
 使用 Hub 客户端：

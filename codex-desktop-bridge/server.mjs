@@ -4,7 +4,7 @@ import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/prom
 import os from "node:os"
 import path from "node:path"
 
-const version = "0.2.2"
+const version = "0.3.0"
 const resourceUri = "ui://codex-desktop-bridge/main.html"
 const bridgeHome = path.resolve(process.env.QODER_CODEX_BRIDGE_HOME || path.join(os.homedir(), ".qoder-codex-bridge"))
 const listenerPath = path.join(bridgeHome, "listener.json")
@@ -12,6 +12,9 @@ const token = randomBytes(32).toString("base64url")
 const jobs = new Map()
 const requestIndex = new Map()
 const queue = []
+const streams = new Map()
+const terminalStatuses = new Set(["completed", "failed", "unknown"])
+let streamTimer
 const maxConcurrent = 3
 const submissionTimeoutMs = 12 * 60 * 60 * 1000
 const maxResultBytes = 512 * 1024
@@ -108,6 +111,77 @@ function snapshot(job) {
 
 function toolResult(data, text = "桥接状态已更新。") {
   return { content: [{ type: "text", text }], structuredContent: data }
+}
+
+function stopStreamTimerIfIdle() {
+  if (!streamTimer || [...streams.values()].some(responses => responses.size > 0)) return
+  clearInterval(streamTimer)
+  streamTimer = undefined
+}
+
+function removeStream(jobId, response) {
+  const responses = streams.get(jobId)
+  if (!responses) return
+  responses.delete(response)
+  if (responses.size === 0) streams.delete(jobId)
+  stopStreamTimerIfIdle()
+}
+
+function writeJobEvent(response, job) {
+  if (response.destroyed || response.writableEnded) return
+  response.write(`event: job\ndata: ${JSON.stringify(publicJob(job))}\n\n`)
+}
+
+function publishJob(job) {
+  const responses = streams.get(job.id)
+  if (!responses) return
+  for (const response of [...responses]) {
+    if (response.destroyed || response.writableEnded) {
+      removeStream(job.id, response)
+      continue
+    }
+    writeJobEvent(response, job)
+    if (terminalStatuses.has(job.status)) response.end()
+  }
+}
+
+async function refreshAndPublish(job) {
+  const previous = JSON.stringify([job.status, job.sessionId, job.error, job.completedAt])
+  await refreshJob(job)
+  if (previous !== JSON.stringify([job.status, job.sessionId, job.error, job.completedAt])) publishJob(job)
+}
+
+function ensureStreamTimer() {
+  if (streamTimer) return
+  streamTimer = setInterval(() => {
+    for (const [jobId, responses] of streams) {
+      const job = jobs.get(jobId)
+      if (job) void refreshAndPublish(job).catch(error => process.stderr.write(`SSE refresh error: ${error.message}\n`))
+      for (const response of responses) {
+        if (!response.destroyed && !response.writableEnded) response.write(": ping\n\n")
+      }
+    }
+  }, 1000)
+}
+
+function startStream(request, response, job) {
+  response.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Connection": "keep-alive",
+    "X-Content-Type-Options": "nosniff",
+  })
+  response.flushHeaders?.()
+  let responses = streams.get(job.id)
+  if (!responses) {
+    responses = new Set()
+    streams.set(job.id, responses)
+  }
+  responses.add(response)
+  response.once("close", () => removeStream(job.id, response))
+  writeJobEvent(response, job)
+  if (terminalStatuses.has(job.status)) response.end()
+  else ensureStreamTimer()
 }
 
 function validateResult(value) {
@@ -298,6 +372,14 @@ async function handleHttp(request, response) {
       const job = await createJob(await requestBody(request))
       return sendJson(response, 202, publicJob(job))
     }
+    const streamMatch = url.pathname.match(/^\/jobs\/([a-f0-9-]{36})\/events$/)
+    if (request.method === "GET" && streamMatch) {
+      const job = jobs.get(streamMatch[1])
+      if (!job) throw httpError(404, "任务不存在；桥接服务重启后不会恢复内存中的任务")
+      await refreshJob(job)
+      startStream(request, response, job)
+      return
+    }
     const match = url.pathname.match(/^\/jobs\/([a-f0-9-]{36})$/)
     if (request.method === "GET" && match) {
       const job = jobs.get(match[1])
@@ -387,6 +469,7 @@ async function handleRpc(request) {
         job.status = "running"
         job.submittedAt = job.submittedAt || new Date().toISOString()
         job.error = undefined
+        publishJob(job)
         return reply({ id, result: toolResult(snapshot()) })
       }
       if (params.name === "bridge_mark_unconfirmed" && typeof args.jobId === "string" && typeof args.message === "string") {
@@ -396,6 +479,7 @@ async function handleRpc(request) {
         }
         job.status = "unknown"
         job.error = args.message.slice(0, 500)
+        publishJob(job)
         return reply({ id, result: toolResult(snapshot()) })
       }
       return reply({ id, result: { isError: true, content: [{ type: "text", text: "工具名称或参数无效。" }] } })

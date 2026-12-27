@@ -40,6 +40,8 @@ python "<skill-dir>/scripts/qoder_delegate.py" wait "<任务 ID>" --timeout 1800
 python "<skill-dir>/scripts/qoder_delegate.py" status "<任务 ID>"
 ```
 
+默认 `poll` 模式每 2 秒轮询。需要插件主动推送完成事件时，使用 `--mode stream`；它通过 SSE 长连接工作，但仍要求 Codex 的等待进程保持在线，连接中断后用原任务 ID 重新 `wait`，不要重新提交任务。
+
 可能重试同一提交时，生成并复用唯一 `--request-id`。提交结果未确认时，不要直接创建另一个请求 ID 重试；先检查 Qoder 会话，避免重复执行。
 
 等待超时或本地中断等待不等于 Qoder 任务已停止。使用原任务 ID 继续等待，不要重复提交。

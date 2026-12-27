@@ -44,6 +44,14 @@ python scripts/qoder_delegate.py submit --workspace "<项目绝对路径>" --pro
 python scripts/qoder_delegate.py wait "<任务 ID>" --timeout 1800
 ```
 
+默认 `poll` 模式每 2 秒查询一次。需要由插件主动推送完成事件时，使用 SSE 长连接模式：
+
+```bash
+python scripts/qoder_delegate.py wait "<任务 ID>" --mode stream --timeout 1800
+```
+
+`stream` 仍需 Codex 的等待进程保持在线；连接中断后可用原任务 ID 重新 `wait`，不会取消 Qoder 后台任务。
+
 连接信息保存在 `~/.qoder-codex-bridge/listener.json`，其中包含每次服务启动时生成的随机密钥。不要分享该文件；它不包含 Qoder 登录令牌。
 
 ## 结果契约
@@ -74,6 +82,7 @@ python scripts/qoder_delegate.py wait "<任务 ID>" --timeout 1800
 - 当前版本只支持一个桥接页面实例，不支持主动取消已接受的 Qoder 会话。
 - MCP 服务重启后不会恢复内存中的队列；已有结果文件仍保留，但需要重新提交未开始的任务。
 - 等待超时只停止 Codex 的本地等待，不表示 Qoder 后台任务已停止。
+- `stream` 模式只改变结果传输方式，仍需 Codex 在线等待；客户端退出或电脑重启后不会主动唤醒 Codex。
 - Qoder 的摘要不是正确性证明，Codex 仍须检查实际 diff 和测试证据。
 
 ## 开发验证

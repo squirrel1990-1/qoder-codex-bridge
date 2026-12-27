@@ -74,7 +74,9 @@ def terminal_code(status):
     return 0
 
 
-def wait_for_job(connection, job_id, timeout, interval):
+def wait_for_job(connection, job_id, timeout, interval, mode):
+    if mode == "stream":
+        return wait_for_job_stream(connection, job_id, timeout)
     if timeout < 0 or interval <= 0:
         raise BridgeError("timeout 必须大于等于 0，poll-interval 必须大于 0。")
     deadline = time.monotonic() + timeout
@@ -91,6 +93,59 @@ def wait_for_job(connection, job_id, timeout, interval):
             })
             return 4
         time.sleep(min(interval, max(0, deadline - time.monotonic())))
+
+
+def wait_for_job_stream(connection, job_id, timeout):
+    if timeout < 0:
+        raise BridgeError("timeout 必须大于等于 0。")
+    deadline = time.monotonic() + timeout
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{connection['port']}/jobs/{job_id}/events",
+        headers={"Authorization": f"Bearer {connection['token']}", "Accept": "text/event-stream"},
+    )
+    last_job = None
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            event_name = ""
+            data_lines = []
+            while True:
+                if time.monotonic() >= deadline:
+                    emit({
+                        "waitStatus": "timeout",
+                        "message": "等待超时，但 Qoder 后台任务可能仍在运行；可使用 wait 子命令继续等待。",
+                        "job": last_job,
+                    })
+                    return 4
+                raw = response.readline()
+                if not raw:
+                    raise BridgeError("推送连接已关闭；可使用原任务 ID 重新 wait，Qoder 后台任务不会被取消。")
+                line = raw.decode("utf-8").rstrip("\r\n")
+                if not line:
+                    if event_name == "job" and data_lines:
+                        try:
+                            job = json.loads("\n".join(data_lines))
+                        except json.JSONDecodeError as error:
+                            raise BridgeError(f"推送事件不是有效 JSON：{error}")
+                        last_job = job
+                        if job.get("status") in {"completed", "failed", "unknown"}:
+                            emit(job)
+                            return terminal_code(job["status"])
+                    event_name = ""
+                    data_lines = []
+                elif line.startswith(":"):
+                    continue
+                elif line.startswith("event:"):
+                    event_name = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip())
+    except urllib.error.HTTPError as error:
+        try:
+            detail = json.loads(error.read().decode("utf-8")).get("error", str(error))
+        except Exception:
+            detail = str(error)
+        raise BridgeError(f"桥接接口返回 HTTP {error.code}：{detail}")
+    except (urllib.error.URLError, TimeoutError) as error:
+        raise BridgeError(f"推送连接中断：{error}。可使用原任务 ID 重新 wait。")
 
 
 def read_text(inline, file_path, label):
@@ -117,14 +172,16 @@ def build_parser():
     submit.add_argument("--request-id", help="用于安全重试的唯一请求 ID。")
     submit.add_argument("--no-wait", action="store_true", help="只提交，不等待结果。")
     submit.add_argument("--timeout", type=float, default=1800, help="等待秒数，默认 1800。")
-    submit.add_argument("--poll-interval", type=float, default=2, help="轮询间隔秒数，默认 2。")
+    submit.add_argument("--poll-interval", type=float, default=2, help="轮询间隔秒数，默认 2；仅 poll 模式使用。")
+    submit.add_argument("--mode", choices=("poll", "stream"), default="poll", help="结果获取模式：poll 轮询（默认）或 stream 长连接推送。")
 
     for name in ("wait", "status"):
         command = commands.add_parser(name, help="等待或读取已有任务。")
         command.add_argument("job_id", help="submit 返回的任务 ID。")
         if name == "wait":
             command.add_argument("--timeout", type=float, default=1800, help="等待秒数，默认 1800。")
-            command.add_argument("--poll-interval", type=float, default=2, help="轮询间隔秒数，默认 2。")
+            command.add_argument("--poll-interval", type=float, default=2, help="轮询间隔秒数，默认 2；仅 poll 模式使用。")
+            command.add_argument("--mode", choices=("poll", "stream"), default="poll", help="结果获取模式：poll 轮询（默认）或 stream 长连接推送。")
     return parser
 
 
@@ -145,9 +202,9 @@ def main():
         if args.no_wait:
             emit(job)
             return 0
-        return wait_for_job(connection, job["id"], args.timeout, args.poll_interval)
+        return wait_for_job(connection, job["id"], args.timeout, args.poll_interval, args.mode)
     if args.command == "wait":
-        return wait_for_job(connection, args.job_id, args.timeout, args.poll_interval)
+        return wait_for_job(connection, args.job_id, args.timeout, args.poll_interval, args.mode)
     job = api(connection, "GET", f"/jobs/{args.job_id}")
     emit(job)
     return terminal_code(job.get("status"))

@@ -170,6 +170,48 @@ try {
     return response.body.status === "completed" ? response.body : null
   }, "result without submission receipt")
   assert.equal(noReceiptCompleted.result.summary, "Completed without a submission receipt.")
+  const streamed = await http(connection, "POST", "/jobs", { ...submission, requestId: "test-request-stream1" })
+  assert.equal(streamed.status, 202)
+  const pickedForStream = await rpc("tools/call", { name: "bridge_poll", arguments: {} })
+  assert.equal(pickedForStream.structuredContent.job.id, streamed.body.id)
+  const streamResponse = await fetch(`http://127.0.0.1:${connection.port}/jobs/${streamed.body.id}/events`, {
+    headers: { Authorization: `Bearer ${connection.token}`, Accept: "text/event-stream" },
+  })
+  assert.equal(streamResponse.status, 200)
+  assert.match(streamResponse.headers.get("content-type"), /text\/event-stream/)
+  const reader = streamResponse.body.getReader()
+  const decoder = new TextDecoder()
+  let sseBuffer = ""
+  async function nextStreamJob() {
+    const deadline = Date.now() + 7000
+    while (Date.now() < deadline) {
+      let end
+      while ((end = sseBuffer.indexOf("\n\n")) !== -1) {
+        const block = sseBuffer.slice(0, end)
+        sseBuffer = sseBuffer.slice(end + 2)
+        if (!block.split("\n").includes("event: job")) continue
+        const data = block.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n")
+        if (data) return JSON.parse(data)
+      }
+      const chunk = await reader.read()
+      if (chunk.done) throw new Error("SSE stream ended before a terminal event")
+      sseBuffer += decoder.decode(chunk.value, { stream: true })
+    }
+    throw new Error("Timed out waiting for SSE job event")
+  }
+  const initialStreamJob = await nextStreamJob()
+  assert.equal(initialStreamJob.status, "submitting")
+  await writeFile(streamed.body.resultPath, JSON.stringify({
+    status: "completed",
+    summary: "Pushed stream fixture.",
+    changedFiles: [],
+    tests: [],
+    remainingIssues: [],
+  }))
+  const pushedStreamJob = await nextStreamJob()
+  assert.equal(pushedStreamJob.status, "completed")
+  assert.equal(pushedStreamJob.result.summary, "Pushed stream fixture.")
+  await reader.cancel()
   if (process.env.QODER_DELEGATE_CLIENT) {
     const client = spawnSync("python", [
       "-I",
@@ -183,8 +225,22 @@ try {
     ], { encoding: "utf8" })
     assert.equal(client.status, 0, client.stderr)
     assert.equal(JSON.parse(client.stdout).result.summary, "Fixture completed.")
+    const streamClient = spawnSync("python", [
+      "-I",
+      process.env.QODER_DELEGATE_CLIENT,
+      "--connection",
+      path.join(bridgeHome, "listener.json"),
+      "wait",
+      streamed.body.id,
+      "--mode",
+      "stream",
+      "--timeout",
+      "1",
+    ], { encoding: "utf8" })
+    assert.equal(streamClient.status, 0, streamClient.stderr)
+    assert.equal(JSON.parse(streamClient.stdout).result.summary, "Pushed stream fixture.")
   }
-  console.log("PASS: discovery, authentication, idempotent submission, MCP pickup, session receipt, and result collection")
+  console.log("PASS: discovery, authentication, idempotent submission, MCP pickup, session receipt, result collection, and SSE push")
 } catch (error) {
   console.error(error.message)
   if (errors.length) console.error(errors.join("").slice(-2000))
