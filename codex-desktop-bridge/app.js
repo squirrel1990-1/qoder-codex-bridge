@@ -10,7 +10,6 @@ const submitTaskButton = document.querySelector("#submit-task")
 const formStatusElement = document.querySelector("#form-status")
 const notifyForm = document.querySelector("#notify-form")
 const codexThreadInput = document.querySelector("#codex-thread")
-const codexThreadOptions = document.querySelector("#codex-thread-options")
 const codexNotifyMode = document.querySelector("#codex-notify-mode")
 const saveNotifyButton = document.querySelector("#save-notify")
 const toggleNotifyButton = document.querySelector("#toggle-notify")
@@ -197,24 +196,36 @@ function notifyReport(text, error = false) {
 
 function renderNotify(data, force = false) {
   const sessions = Array.isArray(data?.sessions) ? data.sessions : []
-  codexThreadOptions.replaceChildren()
+  const previous = codexThreadInput.value
+  codexThreadInput.replaceChildren()
+  const placeholder = document.createElement("option")
+  placeholder.value = ""
+  placeholder.textContent = sessions.length ? "请选择 Codex 会话" : "未找到 Codex 会话"
+  codexThreadInput.append(placeholder)
   for (const session of sessions) {
     const option = document.createElement("option")
     option.value = session.id
-    option.label = `${session.name} · ${session.id}`
-    codexThreadOptions.append(option)
+    option.textContent = `${session.project || "未标项目"} / ${session.name} · ${session.id}`
+    codexThreadInput.append(option)
+  }
+  if (data?.thread && !sessions.some(session => session.id === data.thread)) {
+    const option = document.createElement("option")
+    option.value = data.thread
+    option.textContent = `当前配置 · ${data.thread}`
+    codexThreadInput.append(option)
   }
   if (force || !notifyDirty) {
     codexThreadInput.value = data?.thread || ""
     codexNotifyMode.value = data?.mode === "queue" ? "queue" : "resume"
     notifyDirty = false
-  }
+  } else codexThreadInput.value = previous
   notifyConfigured = Boolean(data?.configured)
   notifyRunning = Boolean(data?.running)
   toggleNotifyButton.textContent = notifyRunning ? "停止回调" : "启动回调"
   saveNotifyButton.disabled = notifyBusy
   toggleNotifyButton.disabled = notifyBusy || (!notifyRunning && !notifyConfigured)
-  const target = sessions.find(session => session.id === data?.thread)?.name || data?.thread || "未配置"
+  const selected = sessions.find(session => session.id === data?.thread)
+  const target = selected ? `${selected.project || "未标项目"} / ${selected.name}` : data?.thread || "未配置"
   notifyReport(notifyRunning ? `运行中 · ${target}` : notifyConfigured ? `已配置未启动 · ${target}` : "请选择 Codex 会话并保存。")
 }
 
@@ -274,7 +285,7 @@ toggleNotifyButton.addEventListener("click", async () => {
   }
 })
 
-codexThreadInput.addEventListener("input", () => { notifyDirty = true })
+codexThreadInput.addEventListener("change", () => { notifyDirty = true })
 codexNotifyMode.addEventListener("change", () => { notifyDirty = true })
 
 async function markUnconfirmed(jobId, message) {
@@ -395,7 +406,7 @@ if (window.parent === window) {
 } else {
   request("ui/initialize", {
     protocolVersion: "2026-01-26",
-    appInfo: { name: "codex-desktop-bridge", version: "0.6.0" },
+    appInfo: { name: "codex-desktop-bridge", version: "0.6.1" },
     appCapabilities: { availableDisplayModes: ["fullscreen"] },
   }).then(result => {
     if (closed) return

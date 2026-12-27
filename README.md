@@ -65,7 +65,7 @@ Codex 读回结果并独立检查 diff 与测试
 
 ### 1. 安装 Qoder 插件
 
-从 GitHub Releases 下载 `codex-desktop-bridge-<版本>.zip`，在 Qoder Desktop CN 的扩展/插件界面选择安装本地扩展包并启用；如果你的 Qoder 版本只支持目录安装，则解压压缩包后选择 `codex-desktop-bridge` 目录。安装后确认 MCP 服务连接成功（版本 0.6.0）。
+从 GitHub Releases 下载 `codex-desktop-bridge-<版本>.zip`，在 Qoder Desktop CN 的扩展/插件界面选择安装本地扩展包并启用；如果你的 Qoder 版本只支持目录安装，则解压压缩包后选择 `codex-desktop-bridge` 目录。安装后确认 MCP 服务连接成功（版本 0.6.1）。
 
 也可以直接从源码目录安装 `codex-desktop-bridge/`。
 
@@ -172,7 +172,7 @@ python client.py status "<任务 ID>"
 
 ### Qoder 完成后主动通知 Codex 会话
 
-插件 0.6.0+ 可直接在“Codex 完成回调”面板列出并选择本机 Codex 会话，然后选择模式、保存并启动，无需手动敲命令。会话列表只读取名称和 UUID，不读取聊天正文。
+插件 0.6.1+ 可直接在“Codex 完成回调”面板按“项目 / 对话名称 / UUID”列出并选择全部未归档 Codex 会话，然后选择模式、保存并启动，无需手动敲命令。会话列表只读取元数据，不读取聊天正文。
 
 插件 0.5.0+ 已持久化任务，配套 Codex 通知器监听完成事件，并通过 Codex Desktop 自带 CLI 的 `exec resume` 向指定会话发送消息、恢复执行。这样 Codex 不必一直保持 `wait` 进程。
 

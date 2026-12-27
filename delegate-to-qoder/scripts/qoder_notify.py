@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -67,6 +68,31 @@ def detect_codex_cli():
     if candidates:
         return str(max(candidates, key=lambda path: path.stat().st_mtime).resolve())
     raise NotifyError("未找到 Codex CLI。请使用 configure --codex-path 指定 codex.exe。")
+
+
+def list_sessions():
+    database = codex_home() / "state_5.sqlite"
+    if not database.is_file():
+        return []
+    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
+    rows = connection.execute(
+        "SELECT id, name, cwd, updated_at_ms, recency_at_ms FROM threads WHERE archived=0"
+    ).fetchall()
+    sessions = []
+    for row in rows:
+        cwd = row["cwd"] or ""
+        if cwd.startswith("\\\\?\\"):
+            cwd = cwd[4:]
+        project = cwd.rstrip("\\/").replace("\\", "/").rsplit("/", 1)[-1] if cwd else ""
+        sessions.append({
+            "id": row["id"],
+            "name": row["name"] or "未命名会话",
+            "project": project,
+            "cwd": cwd,
+            "updatedAtMs": row["recency_at_ms"] or row["updated_at_ms"] or 0,
+        })
+    return sorted(sessions, key=lambda item: item["updatedAtMs"], reverse=True)
 
 
 def load_config():
@@ -237,6 +263,7 @@ def build_parser():
     notify = commands.add_parser("notify", help="手动通知指定任务，也可用于重发失败通知。")
     notify.add_argument("job_id")
     commands.add_parser("status", help="查看配置和通知状态。")
+    commands.add_parser("sessions", help="列出 Codex 会话名称、项目和 UUID 元数据。")
     return parser
 
 
@@ -244,6 +271,9 @@ def main():
     args = build_parser().parse_args()
     if args.command == "configure":
         return command_configure(args)
+    if args.command == "sessions":
+        print(json.dumps({"sessions": list_sessions()}, ensure_ascii=False))
+        return 0
     config = load_config()
     if args.command == "test":
         warning = send_codex_text(config, "[Qoder 桥接回调测试] 此消息只验证完成通知通道。无需读取文件或调用工具，请只回复“回调测试成功”。")

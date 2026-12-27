@@ -79,9 +79,10 @@ footer { margin-top:20px; color:var(--muted); font-size:12px; }
 <section class="panel">
 <form id="notify-form">
 <label>目标 Codex 会话
-<input id="codex-thread" list="codex-thread-options" placeholder="选择会话或输入 UUID / 精确名称" autocomplete="off">
-<datalist id="codex-thread-options"></datalist>
-<small class="muted">只读取本机 Codex 会话名称和 UUID，不读取聊天正文。</small>
+<select id="codex-thread">
+<option value="">正在读取 Codex 会话…</option>
+</select>
+<small class="muted">按“项目 / 对话名称 / UUID”显示；只读取会话元数据，不读取聊天正文。</small>
 </label>
 <label>回调模式
 <select id="codex-notify-mode">

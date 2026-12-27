@@ -6,7 +6,7 @@ import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 
-const version = "0.6.0"
+const version = "0.6.1"
 const resourceUri = "ui://codex-desktop-bridge/main.html"
 const bridgeHome = path.resolve(process.env.QODER_CODEX_BRIDGE_HOME || path.join(os.homedir(), ".qoder-codex-bridge"))
 const listenerPath = path.join(bridgeHome, "listener.json")
@@ -346,7 +346,7 @@ function readJsonFile(filePath) {
   }
 }
 
-function codexSessions() {
+function codexSessionsFromIndex() {
   let text
   try {
     text = readFileSync(path.join(codexHome, "session_index.jsonl"), "utf8")
@@ -362,14 +362,33 @@ function codexSessions() {
       byId.set(value.id, {
         id: value.id,
         name: typeof value.thread_name === "string" && value.thread_name ? value.thread_name : value.id,
-        updatedAt: typeof value.updated_at === "string" ? value.updated_at : "",
+        project: "",
+        cwd: "",
+        updatedAtMs: Date.parse(value.updated_at) || 0,
       })
     } catch {}
   }
-  return [...byId.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 100)
+  return [...byId.values()].sort((a, b) => b.updatedAtMs - a.updatedAtMs)
 }
 
-function notifyStatus() {
+let sessionCacheTime = 0
+let sessionCache = []
+
+async function codexSessions() {
+  if (Date.now() - sessionCacheTime < 30000) return sessionCache
+  try {
+    const output = await runNotifyHelper(["sessions"])
+    const value = JSON.parse(output)
+    if (!Array.isArray(value.sessions)) throw new Error("会话列表格式无效")
+    sessionCache = value.sessions
+  } catch {
+    sessionCache = codexSessionsFromIndex()
+  }
+  sessionCacheTime = Date.now()
+  return sessionCache
+}
+
+async function notifyStatus() {
   const config = readJsonFile(notifyConfigPath) || {}
   let pid = 0
   try {
@@ -384,7 +403,7 @@ function notifyStatus() {
     running,
     pid: running ? pid : null,
     logPath: notifyLogPath,
-    sessions: codexSessions(),
+    sessions: await codexSessions(),
   }
 }
 
@@ -395,16 +414,17 @@ function runNotifyHelper(args) {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     })
-    let output = ""
-    child.stdout.on("data", chunk => { output = `${output}${chunk}`.slice(-8000) })
-    child.stderr.on("data", chunk => { output = `${output}${chunk}`.slice(-8000) })
+    let stdout = ""
+    let stderr = ""
+    child.stdout.on("data", chunk => { stdout = `${stdout}${chunk}`.slice(-2000000) })
+    child.stderr.on("data", chunk => { stderr = `${stderr}${chunk}`.slice(-8000) })
     child.once("error", reject)
-    child.once("exit", code => code === 0 ? resolve(output) : reject(new Error(output.trim() || `通知器配置命令返回 ${code}`)))
+    child.once("exit", code => code === 0 ? resolve(stdout) : reject(new Error((stderr || stdout).trim() || `通知器配置命令返回 ${code}`)))
   })
 }
 
 async function startNotify() {
-  const current = notifyStatus()
+  const current = await notifyStatus()
   if (current.running) return current
   if (!current.configured) throw new Error("请先选择并保存目标 Codex 会话。")
   await mkdir(codexHome, { recursive: true })
@@ -422,11 +442,11 @@ async function startNotify() {
   child.unref()
   closeSync(logFd)
   writeFileSync(notifyPidPath, String(child.pid), { mode: 0o600 })
-  return notifyStatus()
+  return await notifyStatus()
 }
 
 async function stopNotify() {
-  const current = notifyStatus()
+  const current = await notifyStatus()
   if (current.pid) process.kill(current.pid)
   for (let attempt = 0; attempt < 20 && processAlive(current.pid); attempt += 1) {
     await new Promise(resolve => setTimeout(resolve, 100))
@@ -435,18 +455,18 @@ async function stopNotify() {
   try {
     unlinkSync(notifyPidPath)
   } catch {}
-  return notifyStatus()
+  return await notifyStatus()
 }
 
 async function configureNotify(thread, mode) {
   if (typeof thread !== "string" || !thread.trim() || thread.length > 200 || !["resume", "queue"].includes(mode)) {
     throw new Error("Codex 会话或回调模式无效。")
   }
-  const wasRunning = notifyStatus().running
+  const wasRunning = (await notifyStatus()).running
   if (wasRunning) await stopNotify()
   await runNotifyHelper(["configure", "--thread", thread.trim(), "--mode", mode, "--jobs-path", storePath])
   if (wasRunning) await startNotify()
-  return notifyStatus()
+  return await notifyStatus()
 }
 
 function persistJobs() {
@@ -717,7 +737,7 @@ async function handleRpc(request) {
       if (["bridge_codex_notify_status", "bridge_codex_notify_configure", "bridge_codex_notify_start", "bridge_codex_notify_stop"].includes(params.name)) {
         try {
           let value
-          if (params.name === "bridge_codex_notify_status" && Object.keys(args).length === 0) value = notifyStatus()
+          if (params.name === "bridge_codex_notify_status" && Object.keys(args).length === 0) value = await notifyStatus()
           else if (params.name === "bridge_codex_notify_configure") value = await configureNotify(args.thread, args.mode)
           else if (params.name === "bridge_codex_notify_start" && Object.keys(args).length === 0) value = await startNotify()
           else if (params.name === "bridge_codex_notify_stop" && Object.keys(args).length === 0) value = await stopNotify()

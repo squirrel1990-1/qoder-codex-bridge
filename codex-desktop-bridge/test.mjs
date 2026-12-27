@@ -18,6 +18,17 @@ await writeFile(path.join(codexHome, "session_index.jsonl"), [
   JSON.stringify({ id: "session-a", thread_name: "Alpha session", updated_at: "2026-12-27T01:00:00Z" }),
   JSON.stringify({ id: "session-b", thread_name: "Beta session", updated_at: "2026-12-27T02:00:00Z" }),
 ].join("\n") + "\n")
+const createCodexMetadata = spawnSync("python", ["-I", "-c", `
+import sqlite3
+con = sqlite3.connect(${JSON.stringify(path.join(codexHome, "state_5.sqlite"))})
+con.execute("create table threads (id text primary key, name text, cwd text, updated_at_ms integer, recency_at_ms integer, archived integer)")
+con.executemany("insert into threads values (?, ?, ?, ?, ?, 0)", [
+  ("session-a", "Alpha session", "D:\\\\work\\\\Alpha", 100, 100),
+  ("session-b", "Beta session", "D:\\\\work\\\\Beta", 200, 200),
+])
+con.commit()
+`], { encoding: "utf8" })
+assert.equal(createCodexMetadata.status, 0, createCodexMetadata.stderr)
 const pending = new Map()
 const errors = []
 let sequence = 0
@@ -348,6 +359,8 @@ try {
   const initialNotify = await rpc("tools/call", { name: "bridge_codex_notify_status", arguments: {} })
   assert.equal(initialNotify.structuredContent.configured, false)
   assert.equal(initialNotify.structuredContent.sessions[0].id, "session-b")
+  assert.equal(initialNotify.structuredContent.sessions[0].project, "Beta")
+  assert.equal(initialNotify.structuredContent.sessions[0].name, "Beta session")
   const configuredNotify = await rpc("tools/call", {
     name: "bridge_codex_notify_configure",
     arguments: { thread: "session-b", mode: "queue" },
