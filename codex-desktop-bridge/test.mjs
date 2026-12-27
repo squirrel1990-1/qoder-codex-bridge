@@ -9,33 +9,40 @@ const root = await mkdtemp(path.join(os.tmpdir(), "codex-desktop-bridge-test-"))
 const workspace = path.join(root, "workspace")
 const bridgeHome = path.join(root, "bridge-home")
 await mkdir(workspace)
-const child = spawn(process.execPath, [fileURLToPath(new URL("./server.mjs", import.meta.url))], {
-  env: { ...process.env, QODER_CODEX_BRIDGE_HOME: bridgeHome },
-  stdio: ["pipe", "pipe", "pipe"],
-})
-const exited = new Promise(resolve => child.once("exit", resolve))
 const pending = new Map()
 const errors = []
 let sequence = 0
 let stdout = ""
+let child
+let exited
 
-child.stderr.on("data", chunk => errors.push(chunk.toString("utf8")))
-child.stdout.on("data", chunk => {
-  stdout += chunk.toString("utf8")
-  while (stdout.includes("\n")) {
-    const end = stdout.indexOf("\n")
-    const line = stdout.slice(0, end)
-    stdout = stdout.slice(end + 1)
-    if (!line.trim()) continue
-    const message = JSON.parse(line)
-    const request = pending.get(message.id)
-    if (!request) continue
-    pending.delete(message.id)
-    clearTimeout(request.clock)
-    if (message.error) request.reject(new Error(message.error.message))
-    else request.resolve(message.result)
-  }
-})
+function startServer() {
+  stdout = ""
+  child = spawn(process.execPath, [fileURLToPath(new URL("./server.mjs", import.meta.url))], {
+    env: { ...process.env, QODER_CODEX_BRIDGE_HOME: bridgeHome },
+    stdio: ["pipe", "pipe", "pipe"],
+  })
+  exited = new Promise(resolve => child.once("exit", resolve))
+  child.stderr.on("data", chunk => errors.push(chunk.toString("utf8")))
+  child.stdout.on("data", chunk => {
+    stdout += chunk.toString("utf8")
+    while (stdout.includes("\n")) {
+      const end = stdout.indexOf("\n")
+      const line = stdout.slice(0, end)
+      stdout = stdout.slice(end + 1)
+      if (!line.trim()) continue
+      const message = JSON.parse(line)
+      const request = pending.get(message.id)
+      if (!request) continue
+      pending.delete(message.id)
+      clearTimeout(request.clock)
+      if (message.error) request.reject(new Error(message.error.message))
+      else request.resolve(message.result)
+    }
+  })
+}
+
+startServer()
 
 function rpc(method, params) {
   const id = ++sequence
@@ -77,10 +84,10 @@ const watchdog = setTimeout(() => {
   console.error("Test watchdog expired")
   child.kill()
   process.exit(1)
-}, 20000)
+}, 40000)
 
 try {
-  const connection = await waitFor(async () => JSON.parse(await readFile(path.join(bridgeHome, "listener.json"), "utf8")), "listener discovery")
+  let connection = await waitFor(async () => JSON.parse(await readFile(path.join(bridgeHome, "listener.json"), "utf8")), "listener discovery")
   assert.equal(connection.protocol, 1)
   assert.equal((await http(connection, "GET", "/health", undefined, false)).status, 401)
   await rpc("initialize", {
@@ -243,6 +250,54 @@ try {
     return response.body.status === "completed" ? response.body : null
   }, "panel submitted result")
   assert.equal(panelCompleted.result.summary, "Panel control completed.")
+  const restartRunning = await http(connection, "POST", "/jobs", { ...submission, requestId: "test-request-restart-running" })
+  const restartQueued = await http(connection, "POST", "/jobs", { ...submission, requestId: "test-request-restart-queued" })
+  const pickedRestart = await rpc("tools/call", { name: "bridge_poll", arguments: {} })
+  assert.equal(pickedRestart.structuredContent.job.id, restartRunning.body.id)
+  await rpc("tools/call", { name: "bridge_mark_submitted", arguments: { jobId: restartRunning.body.id, sessionId: "restart-session" } })
+  const oldPid = connection.pid
+  const staleListener = connection
+  child.kill()
+  await exited
+  startServer()
+  connection = await waitFor(async () => {
+    const next = JSON.parse(await readFile(path.join(bridgeHome, "listener.json"), "utf8"))
+    return next.pid === oldPid ? null : next
+  }, "listener after restart")
+  await writeFile(path.join(bridgeHome, "listener.json"), JSON.stringify(staleListener))
+  connection = await waitFor(async () => {
+    const next = JSON.parse(await readFile(path.join(bridgeHome, "listener.json"), "utf8"))
+    return next.pid === oldPid ? null : next
+  }, "listener self-repair")
+  await rpc("initialize", {
+    protocolVersion: "2025-11-25",
+    capabilities: { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } } },
+  })
+  const restored = await rpc("tools/call", { name: "open_bridge", arguments: {} })
+  const restoredJobs = restored.structuredContent.jobs
+  const restoredRunning = restoredJobs.find(item => item.id === restartRunning.body.id)
+  const restoredQueued = restoredJobs.find(item => item.id === restartQueued.body.id)
+  const restoredCompleted = restoredJobs.find(item => item.id === created.body.id)
+  assert.equal(restoredRunning.status, "unknown")
+  assert.equal(restoredRunning.sessionId, "restart-session")
+  assert.match(restoredRunning.error, /重启/)
+  assert.equal(restoredQueued.status, "queued")
+  assert.equal(restoredCompleted.status, "completed")
+  assert.equal(restoredCompleted.result.summary, "Fixture completed.")
+  const duplicateAfterRestart = await http(connection, "POST", "/jobs", { ...submission, requestId: "test-request-restart-queued" })
+  assert.equal(duplicateAfterRestart.body.id, restartQueued.body.id)
+  await writeFile(restartRunning.body.resultPath, JSON.stringify({
+    status: "completed",
+    summary: "Recovered after restart.",
+    changedFiles: [],
+    tests: [],
+    remainingIssues: [],
+  }))
+  const recoveredRunning = await waitFor(async () => {
+    const response = await http(connection, "GET", `/jobs/${restartRunning.body.id}`)
+    return response.body.status === "completed" ? response.body : null
+  }, "result recovery after restart")
+  assert.equal(recoveredRunning.result.summary, "Recovered after restart.")
   if (process.env.QODER_DELEGATE_CLIENT) {
     const client = spawnSync("python", [
       "-I",
@@ -271,7 +326,7 @@ try {
     assert.equal(streamClient.status, 0, streamClient.stderr)
     assert.equal(JSON.parse(streamClient.stdout).result.summary, "Pushed stream fixture.")
   }
-  console.log("PASS: discovery, authentication, idempotent submission, MCP pickup, session receipt, result collection, SSE push, and panel control")
+  console.log("PASS: discovery, authentication, idempotent submission, MCP pickup, session receipt, result collection, SSE push, panel control, and restart persistence")
 } catch (error) {
   console.error(error.message)
   if (errors.length) console.error(errors.join("").slice(-2000))

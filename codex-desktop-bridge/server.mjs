@@ -1,13 +1,15 @@
 import { createServer } from "node:http"
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
-import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises"
+import { readFileSync, renameSync, writeFileSync } from "node:fs"
+import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 
-const version = "0.4.0"
+const version = "0.5.0"
 const resourceUri = "ui://codex-desktop-bridge/main.html"
 const bridgeHome = path.resolve(process.env.QODER_CODEX_BRIDGE_HOME || path.join(os.homedir(), ".qoder-codex-bridge"))
 const listenerPath = path.join(bridgeHome, "listener.json")
+const storePath = path.join(bridgeHome, "jobs.json")
 const token = randomBytes(32).toString("base64url")
 const jobs = new Map()
 const requestIndex = new Map()
@@ -218,6 +220,7 @@ function validateResult(value) {
 }
 
 async function refreshJob(job) {
+  const previous = JSON.stringify([job.status, job.error, job.completedAt, job.result])
   if (job.status === "submitting" && Date.now() - job.pickedAt > submissionTimeoutMs) {
     job.status = "unknown"
     job.error = "提交状态未确认。请检查 Qoder 会话；为避免重复执行，不会自动重试。"
@@ -232,11 +235,13 @@ async function refreshJob(job) {
     job.completedAt = new Date().toISOString()
     job.error = undefined
   } catch (error) {
-    if (error?.code === "ENOENT") return
-    job.status = "failed"
-    job.error = `结果文件无效：${error.message}`
-    job.completedAt = new Date().toISOString()
+    if (error?.code !== "ENOENT") {
+      job.status = "failed"
+      job.error = `结果文件无效：${error.message}`
+      job.completedAt = new Date().toISOString()
+    }
   }
+  if (previous !== JSON.stringify([job.status, job.error, job.completedAt, job.result])) persistJobs()
 }
 
 async function refreshJobs() {
@@ -290,6 +295,53 @@ function validateText(value, name, maxLength, required) {
   return value
 }
 
+function persistJobs() {
+  const storedJobs = [...jobs.values()].map(job => {
+    const stored = { ...job }
+    delete stored.message
+    return stored
+  })
+  const body = JSON.stringify({ version: 1, queue: queue.filter(id => jobs.has(id)), jobs: storedJobs })
+  const temp = `${storePath}.${process.pid}.tmp`
+  writeFileSync(temp, body, { mode: 0o600 })
+  renameSync(temp, storePath)
+}
+
+function restoreJobs() {
+  let data
+  try {
+    data = JSON.parse(readFileSync(storePath, "utf8"))
+    if (data?.version !== 1 || !Array.isArray(data.jobs) || !Array.isArray(data.queue)) throw new Error("任务存储格式无效")
+  } catch (error) {
+    if (error?.code === "ENOENT") return
+    try {
+      const backup = `${storePath}.corrupt-${Date.now()}`
+      renameSync(storePath, backup)
+      process.stderr.write(`Invalid job store moved to ${backup}: ${error.message}\n`)
+    } catch (backupError) {
+      process.stderr.write(`Unable to back up invalid job store: ${backupError.message}\n`)
+    }
+    return
+  }
+  for (const raw of data.jobs) {
+    if (!raw || typeof raw.id !== "string" || typeof raw.requestId !== "string" || typeof raw.prompt !== "string" || typeof raw.workspace !== "string" || typeof raw.resultPath !== "string") continue
+    const job = { ...raw }
+    if (["submitting", "running"].includes(job.status)) {
+      job.status = "unknown"
+      job.error = "插件服务重启，Qoder 执行状态待确认；不会自动重试。若结果文件已落盘，刷新后会自动完成。"
+    }
+    job.message = buildMessage(job)
+    jobs.set(job.id, job)
+    requestIndex.set(job.requestId, job.id)
+  }
+  for (const id of data.queue) {
+    if (jobs.get(id)?.status === "queued" && !queue.includes(id)) queue.push(id)
+  }
+  for (const job of jobs.values()) {
+    if (job.status === "queued" && !queue.includes(job.id)) queue.push(job.id)
+  }
+}
+
 async function createJob(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) throw httpError(400, "请求体必须是 JSON 对象")
   const requestId = body.requestId === undefined ? randomUUID() : validateText(body.requestId, "requestId", 128, true)
@@ -318,6 +370,7 @@ async function createJob(body) {
   jobs.set(id, job)
   requestIndex.set(requestId, id)
   queue.push(id)
+  persistJobs()
   return job
 }
 
@@ -328,6 +381,7 @@ async function pickJob() {
   const job = jobs.get(queue.shift())
   job.status = "submitting"
   job.pickedAt = Date.now()
+  persistJobs()
   return job
 }
 
@@ -413,6 +467,9 @@ async function handleHttp(request, response) {
 }
 
 await mkdir(bridgeHome, { recursive: true })
+restoreJobs()
+await refreshJobs()
+if (jobs.size > 0) persistJobs()
 const httpServer = createServer((request, response) => { void handleHttp(request, response) })
 await new Promise((resolve, reject) => {
   httpServer.once("error", reject)
@@ -427,9 +484,37 @@ const listener = {
   pid: process.pid,
   createdAt: new Date().toISOString(),
 }
-const listenerTemp = `${listenerPath}.${process.pid}.tmp`
-await writeFile(listenerTemp, `${JSON.stringify(listener, null, 2)}\n`, { mode: 0o600 })
-await rename(listenerTemp, listenerPath)
+function publishListener() {
+  const listenerTemp = `${listenerPath}.${process.pid}.tmp`
+  writeFileSync(listenerTemp, `${JSON.stringify(listener, null, 2)}\n`, { mode: 0o600 })
+  renameSync(listenerTemp, listenerPath)
+}
+
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error?.code === "EPERM"
+  }
+}
+
+function repairListener() {
+  try {
+    const current = JSON.parse(readFileSync(listenerPath, "utf8"))
+    if (current.pid === process.pid) return
+    if (Number.isInteger(current.pid) && processAlive(current.pid)) return
+  } catch {}
+  try {
+    publishListener()
+  } catch (error) {
+    process.stderr.write(`Unable to repair listener.json: ${error.message}\n`)
+  }
+}
+
+publishListener()
+const listenerRepairTimer = setInterval(repairListener, 2000)
+listenerRepairTimer.unref()
 
 const reply = message => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`)
 
@@ -496,6 +581,7 @@ async function handleRpc(request) {
         job.status = "running"
         job.submittedAt = job.submittedAt || new Date().toISOString()
         job.error = undefined
+        persistJobs()
         publishJob(job)
         return reply({ id, result: toolResult(snapshot()) })
       }
@@ -506,6 +592,7 @@ async function handleRpc(request) {
         }
         job.status = "unknown"
         job.error = args.message.slice(0, 500)
+        persistJobs()
         publishJob(job)
         return reply({ id, result: toolResult(snapshot()) })
       }

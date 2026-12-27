@@ -294,7 +294,7 @@ if (window.parent === window) {
 } else {
   request("ui/initialize", {
     protocolVersion: "2026-01-26",
-    appInfo: { name: "codex-desktop-bridge", version: "0.4.0" },
+    appInfo: { name: "codex-desktop-bridge", version: "0.5.0" },
     appCapabilities: { availableDisplayModes: ["fullscreen"] },
   }).then(result => {
     if (closed) return

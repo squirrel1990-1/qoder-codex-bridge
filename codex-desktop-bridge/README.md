@@ -63,7 +63,9 @@ python scripts/qoder_delegate.py wait "<任务 ID>" --mode stream --timeout 1800
 
 `stream` 仍需 Codex 的等待进程保持在线；连接中断后可用原任务 ID 重新 `wait`，不会取消 Qoder 后台任务。
 
-连接信息保存在 `~/.qoder-codex-bridge/listener.json`，其中包含每次服务启动时生成的随机密钥。不要分享该文件；它不包含 Qoder 登录令牌。
+连接信息保存在 `~/.qoder-codex-bridge/listener.json`，其中包含每次服务启动时生成的随机密钥。不要分享该文件；它不包含 Qoder 登录令牌。若该文件意外指向已退出的插件进程，存活实例会在约 2 秒内自动修复端口和密钥。
+
+任务元数据和面板历史保存在 `~/.qoder-codex-bridge/jobs.json`，其中包含任务内容、工作区和结果摘要，也不要公开分享。服务启动时会原子读取并恢复该文件。
 
 ## 结果契约
 
@@ -91,7 +93,7 @@ python scripts/qoder_delegate.py wait "<任务 ID>" --mode stream --timeout 1800
 - 若页面未能登记会话回执但结果文件已经落盘，查询任务状态仍会读取结果并完成收尾，不会一直停留在 `submitting`。
 - 最多同时提交三个后台任务。
 - 当前版本只支持一个桥接页面实例，不支持主动取消已接受的 Qoder 会话。
-- MCP 服务重启后不会恢复内存中的队列；已有结果文件仍保留，但需要重新提交未开始的任务。
+- 任务和面板历史持久化在 `jobs.json`。重启后，未开始的 `queued` 任务继续排队；重启前 `submitting/running` 的任务转为 `unknown`，不自动重发，避免重复执行。已有结果文件的任务会在刷新后自动完成。
 - 等待超时只停止 Codex 的本地等待，不表示 Qoder 后台任务已停止。
 - `stream` 模式只改变结果传输方式，仍需 Codex 在线等待；客户端退出或电脑重启后不会主动唤醒 Codex。
 - Qoder 的摘要不是正确性证明，Codex 仍须检查实际 diff 和测试证据。

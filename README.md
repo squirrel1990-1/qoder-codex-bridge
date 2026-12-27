@@ -64,7 +64,7 @@ Codex 读回结果并独立检查 diff 与测试
 
 ### 1. 安装 Qoder 插件
 
-从 GitHub Releases 下载 `codex-desktop-bridge-<版本>.zip`，在 Qoder Desktop CN 的扩展/插件界面选择安装本地扩展包并启用；如果你的 Qoder 版本只支持目录安装，则解压压缩包后选择 `codex-desktop-bridge` 目录。安装后确认 MCP 服务连接成功（版本 0.4.0）。
+从 GitHub Releases 下载 `codex-desktop-bridge-<版本>.zip`，在 Qoder Desktop CN 的扩展/插件界面选择安装本地扩展包并启用；如果你的 Qoder 版本只支持目录安装，则解压压缩包后选择 `codex-desktop-bridge` 目录。安装后确认 MCP 服务连接成功（版本 0.5.0）。
 
 也可以直接从源码目录安装 `codex-desktop-bridge/`。
 
@@ -177,7 +177,8 @@ python client.py status "<任务 ID>"
 - **默认当前会话**：防止无意中创建大量独立对话；只有明确请求才新建会话。
 - **防重复提交**：提交未确认时转为 `unknown`，不自动重试；需要重试同一请求时复用同一个 `requestId`。
 - **本地数据位置**：
-  - 插件连接信息：`~/.qoder-codex-bridge/listener.json`（含随机密钥，请勿公开）
+  - 插件连接信息：`~/.qoder-codex-bridge/listener.json`（含随机密钥，请勿公开；若文件指向已退出进程，存活插件会自动修复）
+  - 插件任务与面板历史：`~/.qoder-codex-bridge/jobs.json`（含任务内容和结果摘要，请勿公开）
   - 任务结果：`<工作区>/.qoder-codex-bridge/<任务ID>/result.json`
   - Hub 数据：`~/.harness-hub/`（`hub.db`、`config.json`、`listener.json`）
 - **超时语义**：等待超时或本地中断等待不等于 Qoder 后台任务已停止；请用原任务 ID 继续查询，不要重复提交。
@@ -206,7 +207,7 @@ python -m unittest discover -s tests -v
 - 插件链路已在 Qoder Desktop CN 0.6.12 / Windows 11 上实测；其他 Qoder 版本或操作系统未验证，可能缺少所需的 MCP Apps / `ui/message` 宿主能力。
 - 首次会话创建和插件授权仍需人工确认，自动化无法绕过。
 - 当前桥接只支持一个页面实例，最多同时提交三个任务，不支持主动取消已接受的 Qoder 会话。
-- Qoder 插件重启后内存队列会丢失；已有结果文件仍保留，未开始的任务需要重新提交。Hub 的持久化层可缓解这一问题。
+- 任务和面板历史持久化在 `jobs.json`。重启后，未开始的 `queued` 任务继续排队；重启前 `submitting/running` 的任务转为 `unknown`，不自动重发，避免重复执行。已有结果文件的任务会在刷新后自动完成。
 - Hub 的持久化、恢复和客户端逻辑由隔离测试覆盖；在真实 Qoder 上启用自动恢复后，建议先自行验证一次重启恢复流程。
 - 不包含 DeepSeek Harness（DSH）适配器；当前范围仅为 Codex → Qoder。
 - Qoder 的摘要和 `result.json` 是工作报告，不是正确性证明；Codex 仍须独立检查实际 diff 和测试证据。
