@@ -93,11 +93,16 @@ try {
   assert.ok(listed.tools.some(tool => tool.name === "open_bridge" && !tool._meta.ui.visibility))
   const globalEntrypoint = listed.tools.find(tool => tool.name === "open_bridge_global")
   assert.equal(globalEntrypoint?._meta?.["qoder/ui"]?.entrypoints?.[0]?.type, "global")
+  const panelSubmit = listed.tools.find(tool => tool.name === "bridge_submit")
+  assert.deepEqual(panelSubmit?._meta?.ui?.visibility, ["app"])
   const resource = await rpc("resources/read", { uri: "ui://codex-desktop-bridge/main.html" })
   assert.match(resource.contents[0].text, /Codex 后台桥接/)
+  assert.match(resource.contents[0].text, /id="task-form"/)
+  assert.match(resource.contents[0].text, /新建委派任务/)
   const appSource = await readFile(new URL("./app.js", import.meta.url), "utf8")
   assert.match(appSource, /target: "active"/)
   assert.match(appSource, /job\.sessionMode === "new"/)
+  assert.match(appSource, /name: "bridge_submit"/)
   const submission = {
     requestId: "test-request-0001",
     workspace,
@@ -212,6 +217,32 @@ try {
   assert.equal(pushedStreamJob.status, "completed")
   assert.equal(pushedStreamJob.result.summary, "Pushed stream fixture.")
   await reader.cancel()
+  const panelArguments = {
+    workspace,
+    prompt: "Panel control fixture.",
+    acceptance: "Return a panel result.",
+    sessionMode: "active",
+    requestId: "test-request-panel1",
+  }
+  const panelCreated = await rpc("tools/call", { name: "bridge_submit", arguments: panelArguments })
+  assert.equal(panelCreated.structuredContent.job.status, "queued")
+  assert.equal(panelCreated.structuredContent.job.promptPreview, "Panel control fixture.")
+  const panelDuplicate = await rpc("tools/call", { name: "bridge_submit", arguments: panelArguments })
+  assert.equal(panelDuplicate.structuredContent.job.id, panelCreated.structuredContent.job.id)
+  const pickedPanel = await rpc("tools/call", { name: "bridge_poll", arguments: {} })
+  assert.equal(pickedPanel.structuredContent.job.id, panelCreated.structuredContent.job.id)
+  await writeFile(panelCreated.structuredContent.job.resultPath, JSON.stringify({
+    status: "completed",
+    summary: "Panel control completed.",
+    changedFiles: [],
+    tests: [],
+    remainingIssues: [],
+  }))
+  const panelCompleted = await waitFor(async () => {
+    const response = await http(connection, "GET", `/jobs/${panelCreated.structuredContent.job.id}`)
+    return response.body.status === "completed" ? response.body : null
+  }, "panel submitted result")
+  assert.equal(panelCompleted.result.summary, "Panel control completed.")
   if (process.env.QODER_DELEGATE_CLIENT) {
     const client = spawnSync("python", [
       "-I",
@@ -240,7 +271,7 @@ try {
     assert.equal(streamClient.status, 0, streamClient.stderr)
     assert.equal(JSON.parse(streamClient.stdout).result.summary, "Pushed stream fixture.")
   }
-  console.log("PASS: discovery, authentication, idempotent submission, MCP pickup, session receipt, result collection, and SSE push")
+  console.log("PASS: discovery, authentication, idempotent submission, MCP pickup, session receipt, result collection, SSE push, and panel control")
 } catch (error) {
   console.error(error.message)
   if (errors.length) console.error(errors.join("").slice(-2000))

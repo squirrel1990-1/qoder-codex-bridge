@@ -1,6 +1,13 @@
 const statusElement = document.querySelector("#status")
 const countsElement = document.querySelector("#counts")
 const jobsElement = document.querySelector("#jobs")
+const formElement = document.querySelector("#task-form")
+const workspaceInput = document.querySelector("#workspace")
+const sessionModeInput = document.querySelector("#session-mode")
+const promptInput = document.querySelector("#prompt")
+const acceptanceInput = document.querySelector("#acceptance")
+const submitTaskButton = document.querySelector("#submit-task")
+const formStatusElement = document.querySelector("#form-status")
 const pending = new Map()
 const statusLabels = {
   queued: "等待提交",
@@ -17,6 +24,11 @@ let ready = false
 let polling = false
 let timer
 let hostCapabilities = {}
+let panelSubmission = null
+
+try {
+  workspaceInput.value = localStorage.getItem("codex-bridge-workspace") || ""
+} catch {}
 
 const send = message => window.parent.postMessage({ jsonrpc: "2.0", ...message }, "*")
 
@@ -63,8 +75,14 @@ function jobElement(job) {
   article.append(head)
   const workspace = document.createElement("p")
   workspace.className = "job-meta"
-  workspace.textContent = job.workspace
+  workspace.textContent = `${job.sessionMode === "new" ? "独立后台会话" : "当前会话"} · ${job.workspace}`
   article.append(workspace)
+  if (job.promptPreview) {
+    const prompt = document.createElement("p")
+    prompt.className = "job-meta"
+    prompt.textContent = job.promptPreview
+    article.append(prompt)
+  }
   if (job.error) {
     const error = document.createElement("p")
     error.className = "job-result"
@@ -96,6 +114,7 @@ function jobElement(job) {
 
 function render(data) {
   const jobs = Array.isArray(data?.jobs) ? data.jobs : []
+  if (!workspaceInput.value && jobs[0]?.workspace) workspaceInput.value = jobs[0].workspace
   const active = jobs.filter(job => ["queued", "submitting", "running"].includes(job.status)).length
   countsElement.textContent = jobs.length ? `（${active} 个进行中，共显示 ${jobs.length} 个）` : ""
   jobsElement.replaceChildren()
@@ -108,6 +127,55 @@ function render(data) {
   }
   for (const job of jobs) jobsElement.append(jobElement(job))
 }
+
+function formReport(text, error = false) {
+  formStatusElement.textContent = text
+  formStatusElement.dataset.error = String(error)
+}
+
+async function enqueueFromPanel(event) {
+  event.preventDefault()
+  if (!ready) {
+    formReport("桥接尚未连接，暂时不能提交。", true)
+    return
+  }
+  const workspace = workspaceInput.value.trim()
+  const prompt = promptInput.value.trim()
+  const acceptance = acceptanceInput.value.trim()
+  const sessionMode = sessionModeInput.value
+  if (!workspace || !prompt) {
+    formReport("工作区和任务内容不能为空。", true)
+    return
+  }
+  const fingerprint = JSON.stringify([workspace, prompt, acceptance, sessionMode])
+  if (!panelSubmission || panelSubmission.fingerprint !== fingerprint) {
+    panelSubmission = { fingerprint, requestId: crypto.randomUUID().replaceAll("-", "") }
+  }
+  submitTaskButton.disabled = true
+  try {
+    const result = await request("tools/call", {
+      name: "bridge_submit",
+      arguments: { workspace, prompt, acceptance, sessionMode, requestId: panelSubmission.requestId },
+    })
+    if (result?.isError) throw new Error(result.content?.[0]?.text || "桥接服务拒绝提交。")
+    const job = result?.structuredContent?.job
+    if (!job?.id) throw new Error("桥接服务未返回任务 ID。")
+    try {
+      localStorage.setItem("codex-bridge-workspace", workspace)
+    } catch {}
+    promptInput.value = ""
+    acceptanceInput.value = ""
+    panelSubmission = null
+    render(result.structuredContent)
+    formReport(`任务 ${job.id.slice(0, 8)} 已加入队列，页面会自动投递并刷新状态。`)
+  } catch (error) {
+    formReport(`${error.message} 请先在任务列表确认是否已创建；相同内容重试会复用请求 ID。`, true)
+  } finally {
+    submitTaskButton.disabled = !ready
+  }
+}
+
+formElement.addEventListener("submit", enqueueFromPanel)
 
 async function markUnconfirmed(jobId, message) {
   try {
@@ -212,6 +280,7 @@ function dispose() {
     task.reject(new Error("桥接页面已关闭。"))
   }
   pending.clear()
+  submitTaskButton.disabled = true
   window.removeEventListener("message", receive)
   window.removeEventListener("pagehide", dispose)
   report("桥接页面已关闭")
@@ -225,7 +294,7 @@ if (window.parent === window) {
 } else {
   request("ui/initialize", {
     protocolVersion: "2026-01-26",
-    appInfo: { name: "codex-desktop-bridge", version: "0.3.0" },
+    appInfo: { name: "codex-desktop-bridge", version: "0.4.0" },
     appCapabilities: { availableDisplayModes: ["fullscreen"] },
   }).then(result => {
     if (closed) return
@@ -233,11 +302,14 @@ if (window.parent === window) {
     hostCapabilities = result.hostCapabilities || {}
     applyHostContext(result.hostContext)
     ready = Boolean(hostCapabilities.serverTools && hostCapabilities.message)
+    submitTaskButton.disabled = !ready
     send({ method: "ui/notifications/initialized", params: {} })
     if (!ready) {
+      formReport("当前会话不支持消息投递。", true)
       report("当前 Qoder 会话不支持消息投递。请在本地工作区的会话侧边栏中打开，并升级 Qoder。", true)
       return
     }
+    formReport("可手动提交任务，也可等待 Codex 委派。")
     report("桥接已连接，等待 Codex 委派。")
     void poll()
   }).catch(error => {

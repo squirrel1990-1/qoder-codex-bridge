@@ -41,6 +41,7 @@ Codex 读回结果并独立检查 diff 与测试
 
 ## 特性
 
+- **可视化控制面板**：可在桥接页面直接填写工作区、任务和验收标准，选择当前会话或新后台会话，加入队列并查看自动刷新的执行状态与结果摘要。
 - **两种结果获取模式**：默认 `poll` 每 2 秒轮询；`--mode stream` 通过 SSE 长连接由插件主动推送完成事件，延迟近乎即时，但 Codex 仍需保持等待进程在线。
 - **默认复用当前会话**：`sessionMode` 默认 `active`，后续委派追加到打开桥接页面的当前 Qoder 会话；只有显式指定 `new` 才新建后台会话。
 - **不模拟键鼠**：通过 Qoder 官方 `ui/message` 能力发送任务，不读屏、不点击、不占用前台窗口。
@@ -63,7 +64,7 @@ Codex 读回结果并独立检查 diff 与测试
 
 ### 1. 安装 Qoder 插件
 
-从 GitHub Releases 下载 `codex-desktop-bridge-<版本>.zip`，在 Qoder Desktop CN 的扩展/插件界面选择安装本地扩展包并启用；如果你的 Qoder 版本只支持目录安装，则解压压缩包后选择 `codex-desktop-bridge` 目录。安装后确认 MCP 服务连接成功（版本 0.3.0）。
+从 GitHub Releases 下载 `codex-desktop-bridge-<版本>.zip`，在 Qoder Desktop CN 的扩展/插件界面选择安装本地扩展包并启用；如果你的 Qoder 版本只支持目录安装，则解压压缩包后选择 `codex-desktop-bridge` 目录。安装后确认 MCP 服务连接成功（版本 0.4.0）。
 
 也可以直接从源码目录安装 `codex-desktop-bridge/`。
 

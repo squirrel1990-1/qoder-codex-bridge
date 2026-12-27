@@ -4,7 +4,7 @@ import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/prom
 import os from "node:os"
 import path from "node:path"
 
-const version = "0.3.0"
+const version = "0.4.0"
 const resourceUri = "ui://codex-desktop-bridge/main.html"
 const bridgeHome = path.resolve(process.env.QODER_CODEX_BRIDGE_HOME || path.join(os.homedir(), ".qoder-codex-bridge"))
 const listenerPath = path.join(bridgeHome, "listener.json")
@@ -45,6 +45,24 @@ const tools = [
     inputSchema: emptySchema,
     annotations: { readOnlyHint: true },
     _meta: { ui: { resourceUri, visibility: ["app"] }, "qoder/ui": { entrypoints: [{ type: "thread" }] } },
+  },
+  {
+    name: "bridge_submit",
+    description: "从桥接控制面板加入一个委派任务，仅供桥接页面调用。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspace: { type: "string", minLength: 1, maxLength: 4096 },
+        prompt: { type: "string", minLength: 1, maxLength: 60000 },
+        acceptance: { type: "string", maxLength: 20000 },
+        sessionMode: { type: "string", enum: ["active", "new"] },
+        requestId: { type: "string", pattern: "^[A-Za-z0-9_-]{8,128}$" },
+      },
+      required: ["workspace", "prompt", "requestId"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    _meta: { ui: { visibility: ["app"] } },
   },
   {
     name: "bridge_poll",
@@ -88,6 +106,7 @@ function publicJob(job, includeMessage = false) {
     sessionMode: job.sessionMode,
     status: job.status,
     workspace: job.workspace,
+    promptPreview: job.prompt.length > 120 ? `${job.prompt.slice(0, 120)}…` : job.prompt,
     resultPath: job.resultPath,
     sessionId: job.sessionId,
     error: job.error,
@@ -455,6 +474,14 @@ async function handleRpc(request) {
       if (["open_bridge", "open_bridge_global", "open_bridge_thread"].includes(params.name) && Object.keys(args).length === 0) {
         await refreshJobs()
         return reply({ id, result: toolResult(snapshot(), "Codex 桥接已就绪。保持此页面存活，即可接收本机 Codex 的后台委派。") })
+      }
+      if (params.name === "bridge_submit") {
+        try {
+          const job = await createJob(args)
+          return reply({ id, result: toolResult({ ...snapshot(), job: publicJob(job) }, "任务已加入桥接队列。") })
+        } catch (error) {
+          return reply({ id, result: { isError: true, content: [{ type: "text", text: error.message }] } })
+        }
       }
       if (params.name === "bridge_poll" && Object.keys(args).length === 0) {
         const job = await pickJob()
