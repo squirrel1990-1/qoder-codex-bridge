@@ -128,11 +128,7 @@ def build_message(job):
     ])
 
 
-def send_codex_text(config, text):
-    if config.get("mode", "resume") == "queue":
-        command = [config["codexPath"], "queue", "--thread", config["thread"], "--message", text]
-    else:
-        command = [config["codexPath"], "exec", "resume", config["thread"], text, "--skip-git-repo-check", "--json"]
+def run_codex_cli(command):
     try:
         completed = subprocess.run(
             command,
@@ -148,6 +144,19 @@ def send_codex_text(config, text):
         detail = (completed.stderr or completed.stdout or "未知错误").strip()[:800]
         raise NotifyError(f"Codex CLI 返回 {completed.returncode}：{detail}")
     return (completed.stderr or "").strip()[:800]
+
+
+def send_codex_text(config, text):
+    queue_command = [config["codexPath"], "queue", "--thread", config["thread"], "--message", text]
+    if config.get("mode", "resume") == "queue":
+        return run_codex_cli(queue_command)
+    resume_command = [config["codexPath"], "exec", "resume", config["thread"], text, "--skip-git-repo-check", "--json"]
+    try:
+        return run_codex_cli(resume_command)
+    except NotifyError as error:
+        if "already has an active writer" not in str(error):
+            raise
+        return run_codex_cli(queue_command)
 
 
 def send_codex_message(config, job):

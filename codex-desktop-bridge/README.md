@@ -49,7 +49,7 @@ Codex / qoder_delegate.py
 2. 选择 `resume`（完成后恢复会话并自动审查）或 `queue`（只排队消息，不立即启动模型）。
 3. 点击“保存并应用”，再点击“启动回调”。更换配置时，运行中的通知器会自动重启。
 
-该功能复用 `delegate-to-qoder/scripts/qoder_notify.py`，因此需要安装配套 Codex Skill、Python 3.10+ 和支持 `exec resume` 的 Codex CLI。自动恢复会消耗 Codex 额度；通知器停止后不影响 Qoder 执行任务，只是不再主动回调。
+该功能复用 `delegate-to-qoder/scripts/qoder_notify.py`，因此需要安装配套 Codex Skill、Python 3.10+ 和支持 `exec resume` 的 Codex CLI。自动恢复会消耗 Codex 额度；通知器停止后不影响 Qoder 执行任务，只是不再主动回调。已启动的回调会在插件服务重启后自动恢复；面板点击“停止回调”后不会自动启动。目标会话正在 Codex Desktop 中打开时，`resume` 可能因写锁冲突失败，会自动降级用 `codex queue` 排队投递。
 
 ## Codex 侧调用
 

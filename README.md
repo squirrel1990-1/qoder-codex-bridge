@@ -194,7 +194,7 @@ python delegate-to-qoder/scripts/qoder_notify.py test
 python delegate-to-qoder/scripts/qoder_notify.py run
 ```
 
-首次启动会跳过已有历史完成任务，只通知之后新完成的任务。`completed` 和 `failed` 都会通知；消息包含任务 ID、工作区和结果路径，并要求 Codex 独立审查。通知失败不会自动重试，可用 `notify "<任务ID>"` 手动重发。
+首次启动会跳过已有历史完成任务，只通知之后新完成的任务。`completed` 和 `failed` 都会通知；消息包含任务 ID、工作区和结果路径，并要求 Codex 独立审查。通知失败不会自动重试，可用 `notify "<任务ID>"` 手动重发。重启 Qoder 或插件服务后，已启动的回调会在插件启动时自动恢复；在面板里手动点击“停止回调”后不会自动重启。若目标 Codex 会话正在桌面端打开导致 `resume` 写锁冲突，会自动改用 `codex queue` 排队投递。
 
 > 回调使用 Codex 会话当前模型并可能启动一轮审查，因此会消耗 Codex 额度；恢复长会话时还会带入其上下文。若只想排队消息、之后手动处理，可在配置时使用 `--mode queue`，不立即启动模型。通知器需要保持运行；是否启用以及通知哪个会话由用户明确配置。
 

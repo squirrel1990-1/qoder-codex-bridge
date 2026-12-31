@@ -6,7 +6,7 @@ import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 
-const version = "0.6.1"
+const version = "0.6.2"
 const resourceUri = "ui://codex-desktop-bridge/main.html"
 const bridgeHome = path.resolve(process.env.QODER_CODEX_BRIDGE_HOME || path.join(os.homedir(), ".qoder-codex-bridge"))
 const listenerPath = path.join(bridgeHome, "listener.json")
@@ -14,6 +14,7 @@ const storePath = path.join(bridgeHome, "jobs.json")
 const codexHome = path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"))
 const notifyConfigPath = path.join(codexHome, "qoder-notify-config.json")
 const notifyPidPath = path.join(codexHome, "qoder-notify.pid")
+const notifyEnabledPath = path.join(codexHome, "qoder-notify.enabled")
 const notifyLogPath = path.join(codexHome, "qoder-notify.log")
 const notifyHelper = path.resolve(process.env.QODER_CODEX_NOTIFY_HELPER || path.join(codexHome, "skills", "delegate-to-qoder", "scripts", "qoder_notify.py"))
 const notifyPython = process.env.QODER_CODEX_NOTIFY_PYTHON || "python"
@@ -442,6 +443,7 @@ async function startNotify() {
   child.unref()
   closeSync(logFd)
   writeFileSync(notifyPidPath, String(child.pid), { mode: 0o600 })
+  writeFileSync(notifyEnabledPath, "1", { mode: 0o600 })
   return await notifyStatus()
 }
 
@@ -455,7 +457,21 @@ async function stopNotify() {
   try {
     unlinkSync(notifyPidPath)
   } catch {}
+  try {
+    writeFileSync(notifyEnabledPath, "0", { mode: 0o600 })
+  } catch {}
   return await notifyStatus()
+}
+
+async function autoStartNotify() {
+  let flag = ""
+  try {
+    flag = readFileSync(notifyEnabledPath, "utf8").trim()
+  } catch {}
+  if (flag === "0") return
+  const current = await notifyStatus()
+  if (current.running || !current.configured) return
+  await startNotify()
 }
 
 async function configureNotify(thread, mode) {
@@ -689,6 +705,7 @@ function repairListener() {
 publishListener()
 const listenerRepairTimer = setInterval(repairListener, 2000)
 listenerRepairTimer.unref()
+autoStartNotify().catch(error => process.stderr.write(`Unable to auto-start notifier: ${error.message}\n`))
 
 const reply = message => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`)
 

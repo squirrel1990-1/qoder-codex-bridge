@@ -80,6 +80,17 @@ class NotifierTests(unittest.TestCase):
         self.assertIn("执行失败", message)
 
     @patch("qoder_notify.subprocess.run")
+    def test_active_writer_falls_back_to_queue(self, run):
+        run.side_effect = [
+            subprocess_result(1, "thread/resume failed: thread test-thread already has an active writer"),
+            subprocess_result(0),
+        ]
+        qoder_notify.send_codex_text(self.config, "message")
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[0][0][0][:3], ["fake-codex", "exec", "resume"])
+        self.assertEqual(run.call_args_list[1][0][0][:3], ["fake-codex", "queue", "--thread"])
+
+    @patch("qoder_notify.subprocess.run")
     def test_failure_requires_manual_retry(self, run):
         run.return_value = subprocess_result(1, "queue failed")
         notifier = qoder_notify.Notifier(self.config, self.state_path)
